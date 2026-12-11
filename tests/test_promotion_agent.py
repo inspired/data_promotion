@@ -193,12 +193,40 @@ class TestRunJob(Base):
         out = self.staged_events()
         self.assertEqual([e["time"] for e in out], [H06 + m * 60 for m in range(10, 20)])
         for e in out:
-            self.assertEqual(e["fields"], {"node_guid": "abc", "promote_job": "job1"})
+            self.assertEqual(e["fields"], {"node_guid": "abc", "promote_job": "job1", "edge_forwarder": GUID})
             self.assertEqual(e["index"], "_internal")
             self.assertEqual(e["sourcetype"], "splunkd")
         self.assertEqual(os.listdir(self.cfg.get("agent", "work_dir")), [])
         # The agent never writes the job record.
         self.assertEqual(self.kv.get(ra.JOBS, "job1")["status"], "pending")
+
+    def test_stamps_writer_guid(self):
+        # A file written by GUID2 and read by this agent (GUID), as on a shared store
+        self.write_hour(H06, [event(H06 + 5)], guid=GUID2)
+        self.submit(H06, H06 + HOUR)
+        self.agent_run(served={GUID2: ["splunkd"]})
+        out = self.staged_events()
+        self.assertEqual(out[0]["fields"], {"node_guid": "abc", "promote_job": "job1", "edge_forwarder": GUID2})
+
+    def test_unknown_writer_not_stamped(self):
+        name = self.write_hour(H06, [event(H06 + 5)])
+        d = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd")
+        os.rename(os.path.join(d, name), os.path.join(d, name.replace("_" + GUID, "")))
+        self.submit(H06, H06 + HOUR)
+        self.agent_run(served={ra.UNKNOWN_GUID: ["splunkd"]})
+        self.assertNotIn("edge_forwarder", self.staged_events()[0]["fields"])
+        self.assertEqual(self.task()["status"], "done", self.task().get("message"))
+        self.assertIn("1 event(s) without edge_forwarder", self.task()["message"])
+
+    def test_no_stamp_without_tag_events(self):
+        self.cfg.cp.set("agent", "tag_events", "false")
+        self.write_hour(H06, [event(H06 + 5)])
+        self.submit(H06, H06 + HOUR)
+        self.agent_run()
+        fields = self.staged_events()[0].get("fields") or {}
+        self.assertNotIn("edge_forwarder", fields)
+        self.assertNotIn("promote_job", fields)
+        self.assertNotIn("without edge_forwarder", self.task()["message"])
 
     def test_runs_each_job_once(self):
         self.write_hour(H06, [event(H06 + 5)])
@@ -214,7 +242,7 @@ class TestRunJob(Base):
         self.submit(H06, H06 + HOUR)
         self.agent_run()
         out = self.staged_events()
-        self.assertEqual(out[0]["fields"], {"promote_job": "job1"})
+        self.assertEqual(out[0]["fields"], {"promote_job": "job1", "edge_forwarder": GUID})
         self.assertTrue(all(n.endswith(".stash_hec") for n in
                             os.listdir(os.path.join(self.cfg.get("agent", "staging_dir"), "job1"))))
 

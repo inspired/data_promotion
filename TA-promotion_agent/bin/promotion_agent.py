@@ -21,7 +21,8 @@ Runs as a Splunk scripted input (passAuth = splunk-system-user). Each run:
        - selects Ingest Actions output files by day directory + filename epochs
        - streams them, keeping only events whose "time" is inside
          [earliest, latest) (and optionally matching an index filter)
-       - tags each event with the indexed field promote_job=<job id>
+       - tags each event with the indexed fields promote_job=<job id> and
+         edge_forwarder=<GUID of the forwarder that wrote the file>
        - sets the event's index to the job's destination index, if the job has one
        - renames filtered files (*.stash_hec) into the staging dir below
          $SPLUNK_HOME/var/spool/splunk, where Splunk's built-in [batch://...stash_hec]
@@ -90,6 +91,9 @@ INDEX_NAME_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]{0,79}$")
 # Indexed field that marks promoted events. Events in the dump that carry it are never
 # promoted again.
 JOB_FIELD = "promote_job"
+# Indexed field that names the forwarder (writer GUID from the file name) a promoted event
+# came from, so the Search Head can tell which hours of which forwarder are already promoted.
+EDGE_FIELD = "edge_forwarder"
 
 log = logging.getLogger("promotion_agent")
 
@@ -922,13 +926,17 @@ def select_files(backend, sourcetype, earliest, latest, slack, forwarders=None):
     return [(n, s, h) for _, n, s, h in sorted(picked.values())]
 
 
-def filter_stream(src, dst, earliest, latest, index_filter, job_id, tag, target_index=None):
+def filter_stream(src, dst, earliest, latest, index_filter, job_id, tag, target_index=None, writer=None,
+                  ranges=None):
     """Copy matching NDJSON lines from src to dst. Returns (kept, skipped, bad).
 
     Events that already carry promote_job (output of an earlier promotion that was written
     to the dump again) are skipped, so a promotion loop cannot multiply events.
     target_index: send every event to this index instead of its own (index_filter still
-    matches the original index)."""
+    matches the original index).
+    writer: the file's writer GUID; tagged events get edge_forwarder=<writer> unless it is
+    None or UNKNOWN."""
+    stamp = writer if writer not in (None, UNKNOWN_GUID) else None
     kept = skipped = bad = 0
     match_all = index_filter in ("", "*")
     for raw in src:
@@ -957,6 +965,8 @@ def filter_stream(src, dst, earliest, latest, index_filter, job_id, tag, target_
                     fields = {}
                     ev["fields"] = fields
                 fields[JOB_FIELD] = job_id
+                if stamp:
+                    fields[EDGE_FIELD] = stamp
             if target_index:
                 ev["index"] = target_index
             dst.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
@@ -1103,6 +1113,7 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
 
     min_free = cfg.getint("agent", "min_free_bytes")
     sink = sink_factory(key)
+    unstamped = 0
     try:
         task.save(force=True, files_total=len(files), message="promoting")
         for name, size, handle in files:
@@ -1111,8 +1122,11 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
             wait_for_room(cfg, kv, sink, task, key)
             with backend.open(handle) as src:
                 dst = sink.begin(name, min_free)
+                writer = parse_writer_guid(name)
                 kept, skipped, bad = filter_stream(src, dst, earliest, latest, index_filter, job_id, tag,
-                                                    target_index)
+                                                    target_index, writer=writer)
+                if writer == UNKNOWN_GUID:
+                    unstamped += kept
                 sink.end(kept)
             r = task.rec
             task.save(files_done=r["files_done"] + 1, bytes_read=r["bytes_read"] + size,
@@ -1122,7 +1136,10 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
     finally:
         sink.close()
 
-    task.finish("done", sink.done_message(task.rec["events_staged"], task.rec["files_done"]))
+    message = sink.done_message(task.rec["events_staged"], task.rec["files_done"])
+    if tag and unstamped:
+        message += "; %d event(s) without edge_forwarder (file names without a forwarder GUID)" % unstamped
+    task.finish("done", message)
     log.info("action=task_done job=%s %s", job_id,
              " ".join("%s=%s" % (k, task.rec[k]) for k in Task.STATS))
 
