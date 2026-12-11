@@ -60,6 +60,11 @@ DEFAULT_MAX_BYTES_PER_JOB = 53687091200
 FILE_SLACK_SECONDS = 3600
 FORWARDER_STALE_SECONDS = 15 * 60
 MAX_JOBS_LISTED = 1000
+# A job's selection: at most this many (forwarder, index, range) slices, and only for
+# forwarders whose add-on understands it.
+MAX_SELECT = 5000
+SELECT_MIN_AGENT_VERSION = (3, 0, 0)
+SELECT_REPLACES = ("forwarders", "earliest", "latest", "index_filter")
 
 log = logging.getLogger("promotion_api")
 
@@ -140,6 +145,39 @@ def parse_forwarders(v, field="forwarders"):
     if bad:
         raise ApiError(400, "invalid forwarder GUID: %s" % bad[0], field)
     return guids
+
+
+def validate_select(v):
+    """A job's selection -> list of {forwarder, index, earliest, latest}, GUIDs upper case,
+    epoch seconds as ints, sorted by forwarder, index and earliest."""
+    if not isinstance(v, list) or not v:
+        raise ApiError(400, "select must be a non-empty list of {forwarder, index, earliest, latest}", "select")
+    if len(v) > MAX_SELECT:
+        raise ApiError(400, "select has %d entries; at most %d" % (len(v), MAX_SELECT), "select")
+    out = []
+    for e in v:
+        if not isinstance(e, dict):
+            raise ApiError(400, "select entries must be objects with forwarder, index, earliest and latest", "select")
+        guid = str(e.get("forwarder") or "").strip().upper()
+        if not GUID_RE.match(guid):
+            raise ApiError(400, "select: invalid forwarder GUID: %s" % (e.get("forwarder") or ""), "select")
+        index = str(e.get("index") or "").strip()
+        if not INDEX_NAME_RE.match(index):
+            raise ApiError(400, "select: invalid index: %s" % index, "select")
+        lo, hi = _num(e.get("earliest")), _num(e.get("latest"))
+        if lo is None or hi is None or lo <= 0:
+            raise ApiError(400, "select: earliest and latest must be epoch seconds", "select")
+        lo, hi = int(lo), int(-(-hi // 1))
+        if hi <= lo:
+            raise ApiError(400, "select: latest must be after earliest", "select")
+        out.append({"forwarder": guid, "index": index, "earliest": lo, "latest": hi})
+    return sorted(out, key=lambda e: (e["forwarder"], e["index"], e["earliest"], e["latest"]))
+
+
+def version_tuple(s):
+    """'3.0.0' -> (3, 0, 0); a missing or unreadable version -> ()."""
+    m = re.match(r"^\s*(\d+(?:\.\d+)*)", str(s or ""))
+    return tuple(int(x) for x in m.group(1).split(".")) if m else ()
 
 
 def validate_job_id(job_id):
@@ -519,15 +557,38 @@ class Api:
         if not isinstance(body, dict):
             raise ApiError(400, "send a JSON object")
         st = validate_sourcetype(body.get("sourcetype"))
-        index_filter = validate_index_filter(body.get("index_filter"))
         target = validate_target_index(body.get("target_index"))
-        fwd = parse_forwarders(body.get("forwarders"))
-        earliest, latest = self.resolve_range(body.get("earliest"), body.get("latest"))
+        selection = None
         sources = self.d.kv_query(SOURCES, fields="agent,guid,sourcetypes")
+        if "select" in body:
+            if any(body.get(k) not in (None, "", []) for k in SELECT_REPLACES):
+                raise ApiError(400, "select replaces forwarders, earliest, latest and index_filter: send only "
+                                    "select", "select")
+            selection = validate_select(body.get("select"))
+            fwd = sorted({e["forwarder"] for e in selection})
+            known = {str(s.get("guid") or "").upper() for s in sources}
+            unknown = [g for g in fwd if g not in known]
+            if unknown:
+                raise ApiError(400, "unknown forwarder: %s" % ", ".join(unknown), "select")
+            earliest = min(e["earliest"] for e in selection)
+            latest = max(e["latest"] for e in selection)
+            index_filter = "*"
+        else:
+            index_filter = validate_index_filter(body.get("index_filter"))
+            fwd = parse_forwarders(body.get("forwarders"))
+            earliest, latest = self.resolve_range(body.get("earliest"), body.get("latest"))
         agents = agents_for(sources, st, fwd)
         if not agents:
             raise ApiError(400, "no forwarder holds data for this sourcetype"
                                 + (" among the selected forwarders" if fwd else ""), "sourcetype")
+        if selection is not None:
+            registered = {str(a.get("guid") or "").upper(): a
+                          for a in self.d.kv_query(AGENTS, fields="guid,hostname,agent_version")}
+            old = [(registered.get(a) or {}).get("hostname") or a for a in agents
+                   if version_tuple((registered.get(a) or {}).get("agent_version")) < SELECT_MIN_AGENT_VERSION]
+            if old:
+                raise ApiError(400, "%s run(s) TA-promotion_agent older than 3.0.0, which cannot promote a "
+                                    "selection: upgrade it" % ", ".join(old), "select")
         est = self.estimate(st, fwd, earliest, latest, sources=sources)
         warnings = ["%s would read %d bytes, over its limit of %d (max_bytes_per_job): it will fail "
                     "and promote nothing" % (o["name"], o["bytes"], o["limit"]) for o in est["over_limit"]]
@@ -543,6 +604,9 @@ class Api:
                "message": "waiting for forwarders"}
         if target:
             job["target_index"] = target
+        if selection is not None:
+            job["select"] = json.dumps(selection, separators=(",", ":"))
+            job["select_count"] = len(selection)
         if parse_bool(body.get("dry_run", False)):
             return 200, {"job": job, "estimate": est, "warnings": warnings, "dry_run": True}
         self.d.kv_save(JOBS, job)

@@ -366,6 +366,93 @@ class TestJobs(ApiBase):
                          (api.verify_search("j1"), str(H06), str(H06 + 1801), True))
 
 
+class TestSelect(ApiBase):
+    GUID3 = "0D9C1F4E-7B2A-4C3D-9E8F-112233445566"
+
+    def setUp(self):
+        super().setUp()
+        for g in (GUID, GUID2):
+            rec = self.d.kv.get(api.AGENTS, g)
+            rec["agent_version"] = "3.0.0"
+            self.kv_put(api.AGENTS, rec)
+
+    def sel(self, **kw):
+        e = {"forwarder": GUID2.lower(), "index": "_internal", "earliest": H06, "latest": H06 + HOUR}
+        e.update(kw)
+        return e
+
+    def post(self, select, **extra):
+        return self.call("POST", "jobs", body=dict({"sourcetype": "splunkd", "select": select}, **extra))
+
+    def post_err(self, select, **extra):
+        return self.err("POST", "jobs", body=dict({"sourcetype": "splunkd", "select": select}, **extra))
+
+    def test_create_with_select(self):
+        status, out = self.post([self.sel(), self.sel(forwarder=GUID, earliest=H06 + HOUR, latest=H06 + 2 * HOUR)])
+        job = out["job"]
+        self.assertEqual(status, 201)
+        self.assertEqual((job["forwarders"], job["forwarders_count"], job["agents_expected"], job["earliest"],
+                          job["latest"], job["select_count"], job["index_filter"]),
+                         (" ".join(sorted([GUID, GUID2])), 2, 2, H06, H06 + 2 * HOUR, 2, "*"))
+        stored = json.loads(self.d.kv.get(api.JOBS, job["job_id"])["select"])
+        self.assertEqual(stored[0], {"forwarder": GUID, "index": "_internal",
+                                     "earliest": H06 + HOUR, "latest": H06 + 2 * HOUR})
+        self.assertEqual(stored[1]["forwarder"], GUID2)
+
+    def test_select_refuses_mixed_fields(self):
+        for extra in ({"forwarders": [GUID]}, {"earliest": H06}, {"latest": H06}, {"index_filter": "main"}):
+            e = self.post_err([self.sel()], **extra)
+            self.assertEqual((e.status, e.field), (400, "select"), extra)
+            self.assertIn("send only select", e.message)
+
+    def test_select_validation(self):
+        for bad in ([], "x", {"a": 1}, [self.sel(earliest=H06 + HOUR)], [self.sel(forwarder="nope")],
+                    [self.sel(index="Bad Index")], [self.sel(earliest="soon")], ["x"], [self.sel()] * 5001):
+            e = self.post_err(bad)
+            self.assertEqual((e.status, e.field), (400, "select"), bad if len(str(bad)) < 200 else "5001")
+        self.assertEqual(self.d.kv.query(api.JOBS), [])
+
+    def test_select_accepts_5000(self):
+        entries = [self.sel(earliest=H06 + 2 * i, latest=H06 + 2 * i + 1) for i in range(5000)]
+        status, out = self.post(entries)
+        self.assertEqual((status, out["job"]["select_count"]), (201, 5000))
+
+    def test_select_unknown_forwarder(self):
+        e = self.post_err([self.sel(), self.sel(forwarder=self.GUID3)])
+        self.assertEqual((e.status, e.field), (400, "select"))
+        self.assertIn(self.GUID3, e.message)
+
+    def test_select_refused_for_old_agent(self):
+        rec = self.d.kv.get(api.AGENTS, GUID2)
+        rec["agent_version"] = "2.3.0"
+        self.kv_put(api.AGENTS, rec)
+        e = self.post_err([self.sel()])
+        self.assertEqual((e.status, e.field), (400, "select"))
+        self.assertIn("hf2", e.message)
+        self.assertIn("3.0.0", e.message)
+
+    def test_select_refused_for_agent_without_version(self):
+        rec = self.d.kv.get(api.AGENTS, GUID2)
+        del rec["agent_version"]
+        self.kv_put(api.AGENTS, rec)
+        self.assertEqual(self.post_err([self.sel()]).field, "select")
+
+    def test_select_dry_run_writes_nothing(self):
+        status, out = self.post([self.sel()], dry_run=True)
+        self.assertEqual((status, out["dry_run"], out["job"]["select_count"]), (200, True, 1))
+        self.assertEqual(self.d.kv.query(api.JOBS), [])
+
+    def test_without_select_unchanged(self):
+        _, out = self.call("POST", "jobs", body={"sourcetype": "splunkd", "earliest": H06, "latest": H06 + HOUR})
+        self.assertNotIn("select", out["job"])
+
+    def test_version_tuple(self):
+        self.assertEqual(api.version_tuple("3.0.0"), (3, 0, 0))
+        self.assertEqual(api.version_tuple("3.10.1-beta"), (3, 10, 1))
+        self.assertEqual(api.version_tuple(None), ())
+        self.assertEqual(api.version_tuple("garbage"), ())
+
+
 class TestHandleRequest(unittest.TestCase):
     def setUp(self):
         self.d = FakeSplunkd()

@@ -60,6 +60,7 @@ curl -k -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 | `target_index` | no | Destination index. Empty means each event's original index. The index must exist on the indexers. |
 | `dry_run` | no | `true`: check everything and return the job and estimate, but don't create it. |
 | `reject_over_limit` | no | `true`: refuse the job when a forwarder would read more than its `max_bytes_per_job`. |
+| `select` | no | Promote exact slices instead of one range: a list of `{"forwarder": <GUID>, "index": <name>, "earliest": <epoch>, "latest": <epoch>}`, at most 5,000. An event is promoted when it is inside one of its forwarder's and index's slices (`earliest` included, `latest` excluded). Replaces `forwarders`, `earliest`, `latest` and `index_filter`, which must then be left out; the job's forwarders and range become those of the slices. Refused for forwarders with TA-promotion_agent older than 3.0.0. |
 
 The answer is `201 Created`:
 
@@ -74,6 +75,14 @@ The answer is `201 Created`:
   "estimate": { "forwarders": 1, "bytes": 412000000, "over_limit": [], "...": "..." },
   "warnings": []
 }
+```
+
+A job with `select` also carries `select` (the slices, as a JSON string) and `select_count`.
+
+Every promoted event carries two indexed fields: `promote_job=<job id>` and `edge_forwarder=<GUID of the forwarder that wrote the archive file>` (from TA-promotion_agent 3.0.0). To see which hours of a forwarder's data are already in Splunk:
+
+```
+| tstats count WHERE edge_forwarder=<GUID> sourcetype=<st> BY _time span=1h index
 ```
 
 `warnings` names every forwarder that would read more than its limit: it fails and promotes nothing. Promote a shorter range, or set `reject_over_limit`, to avoid that.
