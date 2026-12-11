@@ -369,6 +369,80 @@ class TestRunJob(Base):
         self.assertFalse(os.path.exists(os.path.join(self.cfg.get("agent", "work_dir"), "job1")))
 
 
+class TestSelect(Base):
+    def submit_select(self, entries, key="job1"):
+        job = {"job_id": key, "sourcetype": "splunkd", "index_filter": "*",
+               "forwarders": " ".join(sorted({e["forwarder"] for e in entries})),
+               "earliest": min(e["earliest"] for e in entries), "latest": max(e["latest"] for e in entries),
+               "select": json.dumps(entries), "status": "pending", "submitted_at": 1}
+        self.kv.put(ra.JOBS, key, job)
+
+    def sel(self, lo, hi, guid=GUID, index="_internal"):
+        return {"forwarder": guid, "index": index, "earliest": lo, "latest": hi}
+
+    def test_select_keeps_only_matching_slices(self):
+        self.write_hour(H06, [event(H06 + 60 * m) for m in range(60)])
+        self.submit_select([self.sel(H06 + 600, H06 + 1200), self.sel(H06 + 1800, H06 + 2400)])
+        self.agent_run()
+        self.assertEqual([e["time"] for e in self.staged_events()],
+                         [H06 + 60 * m for m in list(range(10, 20)) + list(range(30, 40))])
+
+    def test_select_other_index_dropped(self):
+        self.write_hour(H06, [event(H06 + 5, index="main"), event(H06 + 6)])
+        self.submit_select([self.sel(H06, H06 + HOUR)])
+        self.agent_run()
+        self.assertEqual([e["index"] for e in self.staged_events()], ["_internal"])
+
+    def test_select_skips_writers_without_entries(self):
+        self.write_hour(H06, [event(H06 + 5)], guid=GUID)
+        self.write_hour(H06, [event(H06 + 7)], guid=GUID2)
+        self.submit_select([self.sel(H06, H06 + HOUR, guid=GUID2)])
+        self.agent_run(served={GUID: ["splunkd"], GUID2: ["splunkd"]})
+        out = self.staged_events()
+        self.assertEqual([(e["time"], e["fields"]["edge_forwarder"]) for e in out], [(H06 + 7, GUID2)])
+        self.assertEqual(self.task()["files_total"], 1)
+
+    def test_select_boundaries(self):
+        self.write_hour(H06, [event(H06 + t) for t in (100, 200, 300, 400)])
+        self.submit_select([self.sel(H06 + 100, H06 + 200), self.sel(H06 + 300, H06 + 400)])
+        self.agent_run()
+        self.assertEqual([e["time"] for e in self.staged_events()], [H06 + 100, H06 + 300])
+
+    def test_select_overlapping_ranges_keep_event_once(self):
+        self.write_hour(H06, [event(H06 + 60 * m) for m in range(60)])
+        self.submit_select([self.sel(H06, H06 + 1800), self.sel(H06 + 900, H06 + 2400),
+                            self.sel(H06 + 3000, H06 + HOUR)])
+        self.agent_run()
+        self.assertEqual([e["time"] for e in self.staged_events()],
+                         [H06 + 60 * m for m in list(range(40)) + list(range(50, 60))])
+
+    def test_select_lower_case_guid(self):
+        self.write_hour(H06, [event(H06 + 5)])
+        self.submit_select([self.sel(H06, H06 + HOUR, guid=GUID.lower())])
+        self.agent_run()
+        self.assertEqual(len(self.staged_events()), 1)
+
+    def test_bad_select_fails_task(self):
+        self.write_hour(H06, [event(H06 + 5)])
+        self.submit(H06, H06 + HOUR)
+        job = self.kv.get(ra.JOBS, "job1")
+        job["select"] = "not json"
+        self.kv.put(ra.JOBS, "job1", job)
+        self.agent_run()
+        self.assertEqual(self.task()["status"], "failed")
+        self.assertIn("invalid select", self.task()["message"])
+
+    def test_parse_select(self):
+        self.assertIsNone(ra.parse_select(None))
+        self.assertIsNone(ra.parse_select(""))
+        self.assertEqual(ra.parse_select(json.dumps([self.sel(1, 2, guid=GUID.lower()), self.sel(3, 4, index="main")])),
+                         {GUID: {"_internal": [(1.0, 2.0)], "main": [(3.0, 4.0)]}})
+        for bad in ("not json", "{}", '[{"forwarder": "x"}]',
+                    json.dumps([self.sel(5, 5)]), json.dumps([self.sel("a", 5)])):
+            with self.assertRaises(ra.JobError):
+                ra.parse_select(bad)
+
+
 class TestBackPressure(Base):
     """Staged *.stash_hec files are read by Splunk; here a fake clock and a fake 'input'
     that drains the staging dir stand in for it."""

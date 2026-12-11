@@ -9,6 +9,8 @@ Each release lists the version of the Search Head app and of the agent add-on. D
 ### Changes
 - **S3 archives are read through a mount.** The add-on no longer has its own S3 backend and no longer needs the AWS CLI. Mount the bucket read-only, for example with Mountpoint for Amazon S3, and point `fs_root` at it. See [Edge archives in S3](docs/admin-guide.md#edge-archives-in-s3), which also explains how to keep several forwarders from promoting the same files. The settings `s3_uri`, `aws_cli` and `sample_bytes` are gone. `backend = s3` now stops the add-on with an error that says what to change.
 - **Mount check.** New setting `fs_mount`. While that mount point isn't mounted, the add-on publishes no catalog and fails job tasks with `edge archive not mounted`, instead of treating the empty directory as an empty archive.
+- **Promoted events name their forwarder.** Each promoted event carries the indexed field `edge_forwarder`, the GUID of the forwarder that wrote the archive file, next to `promote_job`. Search for what a forwarder's archive has already delivered with `| tstats count WHERE edge_forwarder=<GUID> BY _time span=1h`. Events promoted before this version have no `edge_forwarder`.
+- **Promote exact slices.** A job can carry a selection: a list of forwarder, index and time range. The add-on promotes only events inside one of them, so a playbook can fill the gaps in what is already promoted with one job.
 - **Fewer requests to list an archive.** The add-on lists each directory once and stats only data files. It finds padded and unpadded month and day directories in the parent's listing instead of trying each name, which matters on a mounted bucket, where each lookup can be a request.
 
 ### Fixes

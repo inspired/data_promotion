@@ -935,7 +935,9 @@ def filter_stream(src, dst, earliest, latest, index_filter, job_id, tag, target_
     target_index: send every event to this index instead of its own (index_filter still
     matches the original index).
     writer: the file's writer GUID; tagged events get edge_forwarder=<writer> unless it is
-    None or UNKNOWN."""
+    None or UNKNOWN.
+    ranges: {index: [(earliest, latest), ...]} of a select job; an event is kept only inside
+    one of its index's ranges."""
     stamp = writer if writer not in (None, UNKNOWN_GUID) else None
     kept = skipped = bad = 0
     match_all = index_filter in ("", "*")
@@ -953,6 +955,9 @@ def filter_stream(src, dst, earliest, latest, index_filter, job_id, tag, target_
             skipped += 1
             continue
         if not match_all and not fnmatch.fnmatchcase(str(ev.get("index", "")), index_filter):
+            skipped += 1
+            continue
+        if ranges is not None and not any(lo <= t < hi for lo, hi in ranges.get(str(ev.get("index", "")), ())):
             skipped += 1
             continue
         fields = ev.get("fields")
@@ -974,6 +979,36 @@ def filter_stream(src, dst, earliest, latest, index_filter, job_id, tag, target_
             dst.write(line + b"\n")
         kept += 1
     return kept, skipped, bad
+
+
+def parse_select(value):
+    """A job's select (JSON string or list) -> {writer GUID: {index: [(earliest, latest), ...]}},
+    or None when the job has none. Raises JobError on a malformed selection."""
+    if value in (None, "", []):
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise JobError("invalid select: not JSON")
+    if not isinstance(value, list) or not value:
+        raise JobError("invalid select: expected a non-empty list")
+    out = {}
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise JobError("invalid select: entries must be objects")
+        guid = str(entry.get("forwarder") or "").strip().upper()
+        index = str(entry.get("index") or "").strip()
+        if not guid or not index:
+            raise JobError("invalid select: forwarder and index are required")
+        try:
+            lo, hi = float(entry["earliest"]), float(entry["latest"])
+        except (KeyError, TypeError, ValueError):
+            raise JobError("invalid select: earliest and latest must be numbers")
+        if not lo < hi:
+            raise JobError("invalid select: earliest must be before latest")
+        out.setdefault(guid, {}).setdefault(index, []).append((lo, hi))
+    return out
 
 
 def _num(v, name):
@@ -1088,6 +1123,9 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
     if target_index in ("*", "-"):
         target_index = ""
     forwarders = parse_forwarders(job.get("forwarders"))
+    selection = parse_select(job.get("select"))
+    if selection is not None:
+        index_filter = "*"
     earliest = _num(job.get("earliest"), "earliest")
     latest = _num(job.get("latest"), "latest")
     if not sourcetype or sourcetype == "*" or "/" in sourcetype or ".." in sourcetype:
@@ -1098,6 +1136,8 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
         raise JobError("invalid destination index %r" % target_index)
 
     files = select_files(backend, sourcetype, earliest, latest, slack, forwarders)
+    if selection is not None:
+        files = [f for f in files if parse_writer_guid(f[0]) in selection]
     total = sum(s for _, s, _ in files)
     log.info("action=task_selected job=%s sourcetype=%s earliest=%d latest=%d forwarders=%s "
              "target_index=%s files=%d bytes=%d", job_id, sourcetype, earliest, latest,
@@ -1124,7 +1164,8 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
                 dst = sink.begin(name, min_free)
                 writer = parse_writer_guid(name)
                 kept, skipped, bad = filter_stream(src, dst, earliest, latest, index_filter, job_id, tag,
-                                                    target_index, writer=writer)
+                                                    target_index, writer=writer,
+                                                    ranges=None if selection is None else selection[writer])
                 if writer == UNKNOWN_GUID:
                     unstamped += kept
                 sink.end(kept)
