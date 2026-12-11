@@ -5,17 +5,12 @@ Temporary; Task 8 deletes this file. Fill in the **Result** lines.
 ## 1. Can an ES playbook run another ES playbook as a child?
 
 1. In ES, **Security Content → SOAR Playbooks → Create**, type **ES** (same as *Historical Threat Match Response*), name `Spike - child ES playbook`.
-2. Add one **code** block after start:
-
-   ```python
-   phantom.playbook("local/Historical Threat Match Response", container=container,
-                    name="atc", callback=atc_done)
-   ```
-
-   and a second code block `atc_done` with `phantom.debug("atc_done: %s" % kwargs)`.
+2. Add a **Playbook** block after start and pick *local/Historical Threat Match Response*.
+   **If it is not in the block's list, stop: SOAR does not run an ES playbook as a child.**
+   Name the block `atc`; after it, add a code block `atc_done` with `phantom.debug("atc_done: %s" % kwargs)`.
 3. Attach it instead of *Historical Threat Match Response* in a test automation rule on *Threat - Threat List Activity - Rule*, and trigger a historical match.
 
-**Pass:** the TimeCapsule playbook runs on the same finding to the end (investigation and its notes exist) and `atc_done` is logged.
+**Pass:** the TimeCapsule playbook is offered in the Playbook block, runs on the same finding to the end (investigation and its notes exist), and `atc_done` is logged.
 
 **Result:**
 
