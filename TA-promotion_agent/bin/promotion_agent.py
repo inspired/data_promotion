@@ -32,7 +32,8 @@ Runs as a Splunk scripted input (passAuth = splunk-system-user). Each run:
   Agents never write the job record; the Search Head's "Promotion - Track indexing"
   search rolls the tasks up into the job status.
 
-Only the Python standard library is used. S3 access shells out to the AWS CLI.
+Only the Python standard library is used. An edge archive in S3 is read through a
+read-only file system mount (fs_root, guarded by fs_mount); see the admin guide.
 """
 
 import configparser
@@ -50,9 +51,8 @@ import re
 import shutil
 import socket
 import ssl
-import subprocess
+import stat
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -77,9 +77,6 @@ FILE_RE = re.compile(r"^events_(\d{9,11})_(\d{9,11})_.*\.ndjson(\.gz)?$")
 GUID_RE = re.compile(
     r"_([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\.ndjson(?:\.gz)?$")
 UNKNOWN_GUID = "UNKNOWN"
-S3_KEY_RE = re.compile(
-    r"(?:^|/)year=(\d{4})/month=(\d{1,2})/day=(\d{1,2})/sourcetype=([^/]+)/(events_[^/]+)$"
-)
 DIR_RE = {
     "year": re.compile(r"^year=(\d{4})$"),
     "month": re.compile(r"^month=(\d{1,2})$"),
@@ -113,8 +110,7 @@ DEFAULTS = {
     "agent": {
         "backend": "filesystem",
         "fs_root": "/dumps/splunk9.4-filesystemout",
-        "s3_uri": "",
-        "aws_cli": "aws",
+        "fs_mount": "",
         "work_dir": "$SPLUNK_HOME/var/promotion/work",
         "staging_dir": "$SPLUNK_HOME/var/spool/splunk/promotion",
         "file_slack_seconds": "3600",
@@ -128,7 +124,6 @@ DEFAULTS = {
         "catalog_full_scan_interval": "86400",
         "sample_files": "3",
         "sample_lines": "200",
-        "sample_bytes": "1048576",
         "sample_max_values": "100",
         "tag_events": "true",
         "heartbeat_interval": "300",
@@ -371,203 +366,147 @@ def open_ndjson(path):
         f.close()
 
 
+class StoreUnavailable(Exception):
+    """The edge archive cannot be read (not mounted, missing or unreadable). Never treated
+    as an empty archive: that would delete this forwarder's catalog and end jobs with
+    'no files'."""
+
+
+def _entries(path):
+    """One directory, read with a single listing. Entry types come from the listing
+    itself, so nothing is looked up per entry (on S3 through FUSE, a lookup or stat can
+    be a request)."""
+    with os.scandir(path) as it:
+        return list(it)
+
+
 class FilesystemBackend:
+    """Reads the Ingest Actions layout from a directory: a local disk, NFS, or an S3
+    bucket mounted read-only (Mountpoint for Amazon S3, s3fs, rclone).
+
+    The archive is read with one listing per directory on the path to the data and one
+    stat per data file (for its size). Partition values may be zero-padded or not; the
+    parent's listing says which exist, so no name variant is ever tried."""
     name = "filesystem"
 
-    def __init__(self, root):
+    def __init__(self, root, mount=None):
         self.root = root
+        self.mount = mount or None
 
     @property
     def location(self):
         """Identifies the archive, so a cache from another archive is never reused."""
         return "file://" + os.path.realpath(self.root)
 
+    def check(self):
+        """Raise StoreUnavailable unless the archive can be read now."""
+        if self.mount and not os.path.ismount(self.mount):
+            raise StoreUnavailable("edge archive not mounted: %s is not a mount point (fs_mount)"
+                                   % self.mount)
+        try:
+            st = os.stat(self.root)
+        except OSError as e:
+            raise StoreUnavailable("edge archive not readable: %s (%s)"
+                                   % (self.root, e.strerror or e)) from e
+        if not stat.S_ISDIR(st.st_mode):
+            raise StoreUnavailable("edge archive is not a directory: %s" % self.root)
+
+    @staticmethod
+    def _subdirs(path, kind, want=None):
+        """[(value, path)] of the partition directories of one kind in path, optionally
+        only those whose value is want (a number, or the sourcetype). A directory that
+        is gone (retention) has none; every other error is raised, so a failing mount
+        never looks like an empty archive."""
+        try:
+            entries = _entries(path)
+        except FileNotFoundError:
+            return []
+        out = []
+        for e in entries:
+            m = DIR_RE[kind].match(e.name)
+            if not m:
+                continue
+            value = m.group(1)
+            if want is not None and (value if kind == "sourcetype" else int(value)) != want:
+                continue
+            if e.is_dir():
+                out.append((value, e.path))
+        return out
+
+    @staticmethod
+    def _files(path):
+        """[(name, size, path)] of the data files in one sourcetype directory."""
+        try:
+            entries = _entries(path)
+        except FileNotFoundError:
+            return []
+        out = []
+        for e in entries:
+            if not (FILE_RE.match(e.name) and e.is_file()):
+                continue
+            try:
+                out.append((e.name, e.stat().st_size, e.path))
+            except FileNotFoundError:
+                continue  # removed by retention since the listing
+        return out
+
+    def _day_dirs(self, date):
+        """Directories of one UTC day (month and day zero-padded or not)."""
+        year = os.path.join(self.root, "year=%04d" % date.year)
+        return [dp for _, mp in self._subdirs(year, "month", date.month)
+                for _, dp in self._subdirs(mp, "day", date.day)]
+
     def list_partition(self, day, sourcetype):
         """Return [(name, size, handle)] for one day/sourcetype partition."""
+        self.check()
         out = []
-        for mm in _variants(day.month):
-            for dd in _variants(day.day):
-                p = os.path.join(self.root, "year=%04d" % day.year, "month=" + mm,
-                                 "day=" + dd, "sourcetype=" + sourcetype)
-                if not os.path.isdir(p):
-                    continue
-                for name in os.listdir(p):
-                    full = os.path.join(p, name)
-                    if FILE_RE.match(name) and os.path.isfile(full):
-                        out.append((name, os.path.getsize(full), full))
+        for dp in self._day_dirs(day):
+            for _, sp in self._subdirs(dp, "sourcetype", sourcetype):
+                out.extend(self._files(sp))
         return out
 
     @contextlib.contextmanager
-    def open(self, handle, work_dir):
-        with open_ndjson(handle) as f:
-            yield f
-
-    @contextlib.contextmanager
-    def open_head(self, handle, work_dir, max_bytes):
-        """Open a file for reading its first events only (the whole file is local)."""
+    def open(self, handle):
         with open_ndjson(handle) as f:
             yield f
 
     def walk(self, days=None):
         """Yield (sourcetype, date, name, size, handle) for every file, or only for the
         files of the given UTC days."""
-        def subdirs(path, kind):
-            try:
-                names = os.listdir(path)
-            except OSError:
-                return
-            for n in names:
-                m = DIR_RE[kind].match(n)
-                if m and os.path.isdir(os.path.join(path, n)):
-                    yield m.group(1), os.path.join(path, n)
-
-        def day_dirs():
-            if days is not None:
-                for date in sorted(set(days)):
-                    for mm in _variants(date.month):
-                        for dd in _variants(date.day):
-                            p = os.path.join(self.root, "year=%04d" % date.year,
-                                             "month=" + mm, "day=" + dd)
-                            if os.path.isdir(p):
-                                yield date, p
-                return
-            for y, yp in subdirs(self.root, "year"):
-                for mo, mp in subdirs(yp, "month"):
-                    for d, dp in subdirs(mp, "day"):
+        self.check()
+        if days is not None:
+            dirs = [(date, dp) for date in sorted(set(days)) for dp in self._day_dirs(date)]
+        else:
+            dirs = []
+            for y, yp in self._subdirs(self.root, "year"):
+                for mo, mp in self._subdirs(yp, "month"):
+                    for d, dp in self._subdirs(mp, "day"):
                         try:
-                            yield datetime.date(int(y), int(mo), int(d)), dp
+                            dirs.append((datetime.date(int(y), int(mo), int(d)), dp))
                         except ValueError:
                             continue
-
-        for date, dp in day_dirs():
-            for st, sp in subdirs(dp, "sourcetype"):
-                for name in os.listdir(sp):
-                    full = os.path.join(sp, name)
-                    if FILE_RE.match(name) and os.path.isfile(full):
-                        yield st, date, name, os.path.getsize(full), full
-
-
-class S3Backend:
-    name = "s3"
-
-    def __init__(self, s3_uri, aws_cli="aws"):
-        u = urllib.parse.urlparse(s3_uri)
-        if u.scheme != "s3" or not u.netloc:
-            raise ValueError("s3_uri must look like s3://bucket/prefix")
-        self.bucket = u.netloc
-        self.prefix = u.path.strip("/")
-        self.aws = aws_cli
-
-    @property
-    def location(self):
-        return "s3://%s/%s" % (self.bucket, self.prefix)
-
-    def _key(self, *parts):
-        return "/".join([p for p in (self.prefix,) + parts if p])
-
-    def _list(self, prefix):
-        res = subprocess.run(
-            [self.aws, "s3api", "list-objects-v2", "--bucket", self.bucket,
-             "--prefix", prefix, "--output", "json"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800)
-        if res.returncode != 0:
-            raise JobError("aws s3api list-objects-v2 failed: %s"
-                           % res.stderr.decode(errors="replace").strip())
-        if not res.stdout.strip():
-            return []
-        return json.loads(res.stdout).get("Contents") or []
-
-    def list_partition(self, day, sourcetype):
-        out, seen = [], set()
-        for mm in _variants(day.month):
-            for dd in _variants(day.day):
-                prefix = self._key("year=%04d" % day.year, "month=" + mm,
-                                   "day=" + dd, "sourcetype=" + sourcetype) + "/"
-                for obj in self._list(prefix):
-                    key = obj["Key"]
-                    name = key.rsplit("/", 1)[-1]
-                    if FILE_RE.match(name) and key not in seen:
-                        seen.add(key)
-                        out.append((name, int(obj.get("Size", 0)), key))
-        return out
-
-    @contextlib.contextmanager
-    def open(self, handle, work_dir):
-        suffix = ".ndjson.gz" if handle.endswith(".gz") else ".ndjson"
-        fd, tmp = tempfile.mkstemp(prefix="s3dl_", suffix=suffix, dir=work_dir)
-        os.close(fd)
-        try:
-            res = subprocess.run(
-                [self.aws, "s3", "cp", "--only-show-errors",
-                 "s3://%s/%s" % (self.bucket, handle), tmp],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3600)
-            if res.returncode != 0:
-                raise JobError("aws s3 cp failed: %s"
-                               % res.stderr.decode(errors="replace").strip())
-            with open_ndjson(tmp) as f:
-                yield f
-        finally:
-            with contextlib.suppress(OSError):
-                os.remove(tmp)
-
-    @contextlib.contextmanager
-    def open_head(self, handle, work_dir, max_bytes):
-        """Download only the first max_bytes of an object (ranged GET). The last line, or
-        the gzip stream, is usually cut off; read_head() stops there."""
-        suffix = ".ndjson.gz" if handle.endswith(".gz") else ".ndjson"
-        fd, tmp = tempfile.mkstemp(prefix="s3head_", suffix=suffix, dir=work_dir)
-        os.close(fd)
-        try:
-            res = subprocess.run(
-                [self.aws, "s3api", "get-object", "--bucket", self.bucket, "--key", handle,
-                 "--range", "bytes=0-%d" % (max_bytes - 1), tmp],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
-            if res.returncode != 0:
-                raise JobError("aws s3api get-object failed: %s"
-                               % res.stderr.decode(errors="replace").strip())
-            with open_ndjson(tmp) as f:
-                yield f
-        finally:
-            with contextlib.suppress(OSError):
-                os.remove(tmp)
-
-    def walk(self, days=None):
-        """Yield (sourcetype, date, name, size, key) for every object, or only for the
-        objects of the given UTC days (one listing per day prefix)."""
-        if days is None:
-            objs = self._list(self._key() + "/" if self.prefix else "")
-        else:
-            objs, seen = [], set()
-            for date in sorted(set(days)):
-                for mm in _variants(date.month):
-                    for dd in _variants(date.day):
-                        prefix = self._key("year=%04d" % date.year, "month=" + mm,
-                                           "day=" + dd) + "/"
-                        for obj in self._list(prefix):
-                            if obj["Key"] not in seen:
-                                seen.add(obj["Key"])
-                                objs.append(obj)
-        for obj in objs:
-            m = S3_KEY_RE.search(obj["Key"])
-            if not m:
-                continue
-            y, mo, d, st, name = m.groups()
-            if not FILE_RE.match(name):
-                continue
-            try:
-                date = datetime.date(int(y), int(mo), int(d))
-            except ValueError:
-                continue
-            yield st, date, name, int(obj.get("Size", 0)), obj["Key"]
+        for date, dp in dirs:
+            for st, sp in self._subdirs(dp, "sourcetype"):
+                for name, size, path in self._files(sp):
+                    yield st, date, name, size, path
 
 
 def make_backend(cfg):
     kind = cfg.get("agent", "backend").lower()
-    if kind == "filesystem":
-        return FilesystemBackend(cfg.get("agent", "fs_root"))
     if kind == "s3":
-        return S3Backend(cfg.get("agent", "s3_uri"), cfg.get("agent", "aws_cli"))
-    raise ValueError("unknown backend %r" % kind)
+        raise ValueError(
+            "backend = s3 was removed in TA-promotion_agent 3.0.0: mount the bucket read-only "
+            "(for example with Mountpoint for Amazon S3), set fs_root to the archive in the "
+            "mount and fs_mount to the mount point, and remove backend, s3_uri and aws_cli "
+            "from local/promotion_agent.conf")
+    if kind != "filesystem":
+        raise ValueError("unknown backend %r" % kind)
+    root, mount = cfg.get("agent", "fs_root"), cfg.get("agent", "fs_mount")
+    if mount:
+        r, m = os.path.normpath(root), os.path.normpath(mount)
+        if r != m and not r.startswith(m.rstrip("/") + "/"):
+            raise ValueError("fs_root %s must be fs_mount %s or a directory inside it" % (root, mount))
+    return FilesystemBackend(root, mount)
 
 
 # --------------------------------------------------------------------------- #
@@ -743,7 +682,8 @@ def publish_catalog(kv, backend, agent, newest_per_sourcetype=0, cache=None,
 # --------------------------------------------------------------------------- #
 
 def read_head(f, max_lines):
-    """Yield up to max_lines raw lines; stop quietly at a cut-off end (ranged S3 GET)."""
+    """Yield up to max_lines raw lines; stop quietly at a cut-off end (a file still
+    being written, or a truncated gzip stream)."""
     it = iter(f)
     n = 0
     while n < max_lines:
@@ -811,12 +751,12 @@ class FieldSample:
         }
 
 
-def sample_sourcetype(backend, files, work_dir, max_lines, max_bytes, max_values):
+def sample_sourcetype(backend, files, max_lines, max_values):
     """Sample the first max_lines events of each (name, handle) in files."""
     s = FieldSample()
     for name, handle in files:
         try:
-            with backend.open_head(handle, work_dir, max_bytes) as f:
+            with backend.open(handle) as f:
                 for raw in read_head(f, max_lines):
                     s.add_line(raw)
             s.files += 1
@@ -830,11 +770,9 @@ def publish_fields(kv, cfg, backend, agent, newest, cache, now=None):
 
     cache: {sourcetype: {"files": [names], "summary": {...}}} from the previous run.
     A sourcetype is sampled again only when its newest files changed, so an unchanged
-    store costs no reads (and no S3 GETs). Returns the new cache."""
+    store costs no reads. Returns the new cache."""
     now = int(now or time.time())
-    work_dir = cfg.get("agent", "work_dir")
     max_lines = cfg.getint("agent", "sample_lines")
-    max_bytes = cfg.getint("agent", "sample_bytes")
     max_values = cfg.getint("agent", "sample_max_values")
     new_cache, rows = {}, []
     for st, files in sorted(newest.items()):
@@ -844,8 +782,7 @@ def publish_fields(kv, cfg, backend, agent, newest, cache, now=None):
             entry = hit
         else:
             entry = {"files": names, "sampled_at": now,
-                     "summary": sample_sourcetype(backend, files, work_dir, max_lines,
-                                                  max_bytes, max_values)}
+                     "summary": sample_sourcetype(backend, files, max_lines, max_values)}
         new_cache[st] = entry
         rows.append(dict(entry["summary"], _key="%s|%s" % (agent["guid"], st),
                          agent=agent["guid"], sourcetype=st,
@@ -1172,7 +1109,7 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
             if job_stopped(kv, key):
                 raise Cancelled()
             wait_for_room(cfg, kv, sink, task, key)
-            with backend.open(handle, cfg.get("agent", "work_dir")) as src:
+            with backend.open(handle) as src:
                 dst = sink.begin(name, min_free)
                 kept, skipped, bad = filter_stream(src, dst, earliest, latest, index_filter, job_id, tag,
                                                     target_index)

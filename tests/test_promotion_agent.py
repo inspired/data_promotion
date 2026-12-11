@@ -625,8 +625,8 @@ class TestIncrementalCatalog(Base):
         self.assertEqual(self.keys(), ["other|2026-11-13"])
 
     def test_cache_location_is_the_archive(self):
+        os.makedirs(self.dumps)  # an empty archive is fine; a missing one is an error
         self.assertEqual(self.publish(None)[3]["location"], "file://" + os.path.realpath(self.dumps))
-        self.assertEqual(ra.S3Backend("s3://bucket/dump/").location, "s3://bucket/dump")
 
     def test_run_once_keeps_cache_in_work_dir(self):
         self.write_hour(self.OLD, [event(self.OLD + 1)])
@@ -637,28 +637,6 @@ class TestIncrementalCatalog(Base):
         state["catalog_at"] = 0
         ra.run_once(self.cfg, self.kv, self.backend, AGENT, state, self.sink, now=self.NOW + 900)
         self.assertEqual(self.backend.walks, [None, ["2026-11-19", "2026-11-20"]])
-
-
-class TestS3Walk(unittest.TestCase):
-    def test_recent_days_list_day_prefixes_only(self):
-        from unittest import mock
-        b = ra.S3Backend("s3://bucket/dump")
-        key = "dump/year=2026/month=11/day=19/sourcetype=splunkd/events_1795071600_1795068000_0_000000_%s.ndjson.gz" % GUID
-        listed = []
-
-        def fake_list(prefix):
-            listed.append(prefix)
-            return [{"Key": key, "Size": 7}] if prefix.startswith("dump/year=2026/month=11/day=19") else []
-        with mock.patch.object(b, "_list", fake_list):
-            out = list(b.walk([datetime.date(2026, 11, 19)]))
-        self.assertEqual(listed, ["dump/year=2026/month=11/day=19/"])
-        self.assertEqual([(st, d.isoformat(), size) for st, d, _, size, _ in out],
-                         [("splunkd", "2026-11-19", 7)])
-        listed.clear()
-        with mock.patch.object(b, "_list", fake_list):
-            list(b.walk([datetime.date(2026, 1, 5)]))
-        self.assertEqual(listed, ["dump/year=2026/month=01/day=05/", "dump/year=2026/month=01/day=5/",
-                                  "dump/year=2026/month=1/day=05/", "dump/year=2026/month=1/day=5/"])
 
 
 class TestFieldSampling(Base):
@@ -825,11 +803,187 @@ class TestControlTarget(unittest.TestCase):
         self.assertEqual((uri, auth, verify), ("https://sh1.example.com:8089", "Bearer TOK", True))
 
 
-class TestS3Parsing(unittest.TestCase):
-    def test_key_regex(self):
-        m = ra.S3_KEY_RE.search(
-            "pfx/year=2026/month=11/day=19/sourcetype=splunkd/events_1795071600_1795068000_0_0_x.ndjson")
-        self.assertEqual(m.groups()[:4], ("2026", "11", "19", "splunkd"))
+class TestStoreGuard(Base):
+    """A missing or unmounted archive is an error, never an empty archive: an empty
+    listing would delete the forwarder's catalog and end jobs as 'no files'."""
+
+    def write_one(self):
+        self.write_hour(H06, [event(H06 + 1)])
+
+    def test_missing_fs_root_is_an_error(self):
+        b = ra.FilesystemBackend(os.path.join(self.tmp.name, "nowhere"))
+        with self.assertRaises(ra.StoreUnavailable):
+            list(b.walk())
+        with self.assertRaises(ra.StoreUnavailable):
+            b.list_partition(datetime.date(2026, 11, 19), "splunkd")
+
+    def test_unmounted_fs_mount_is_an_error(self):
+        self.write_one()
+        b = ra.FilesystemBackend(self.dumps, mount=self.dumps)
+        with self.assertRaises(ra.StoreUnavailable) as cm:
+            list(b.walk())
+        self.assertIn("not mounted", str(cm.exception))
+        with self.assertRaises(ra.StoreUnavailable):
+            b.list_partition(datetime.date(2026, 11, 19), "splunkd")
+
+    def test_mounted_fs_mount_is_read(self):
+        from unittest import mock
+        self.write_one()
+        b = ra.FilesystemBackend(self.dumps, mount=self.tmp.name)
+        with mock.patch.object(ra.os.path, "ismount", lambda p: p == self.tmp.name):
+            self.assertEqual(len(list(b.walk())), 1)
+
+    def test_fs_root_must_be_inside_fs_mount(self):
+        cfg = ra.Config(app_dir="/nonexistent", overrides={"agent": {
+            "fs_root": "/data/archive", "fs_mount": "/mnt/edge-archive"}})
+        with self.assertRaises(ValueError):
+            ra.make_backend(cfg)
+        cfg.cp.set("agent", "fs_root", "/mnt/edge-archive/site1")
+        b = ra.make_backend(cfg)
+        self.assertEqual((b.root, b.mount), ("/mnt/edge-archive/site1", "/mnt/edge-archive"))
+
+    def test_s3_backend_setting_fails_with_instructions(self):
+        cfg = ra.Config(app_dir="/nonexistent", overrides={"agent": {"backend": "s3"}})
+        with self.assertRaises(ValueError) as cm:
+            ra.make_backend(cfg)
+        self.assertIn("fs_root", str(cm.exception))
+        self.assertIn("mount", str(cm.exception))
+
+    def test_unreadable_directory_is_an_error_not_skipped(self):
+        self.write_one()
+        month = os.path.join(self.dumps, "year=2026", "month=11")
+        os.chmod(month, 0)
+        try:
+            with self.assertRaises(OSError):
+                list(self.backend.walk())
+        finally:
+            os.chmod(month, 0o755)
+
+    def test_unavailable_store_keeps_the_catalog(self):
+        self.write_one()
+        self.cfg.cp.set("agent", "sample_files", "0")
+        state = ra.run_once(self.cfg, self.kv, self.backend, AGENT, {}, self.sink, now=1000)
+        self.assertEqual(len(self.kv.data[ra.CATALOG]), 1)
+        gone = ra.FilesystemBackend(self.dumps, mount=self.dumps)  # not a mount point
+        os.remove(os.path.join(self.cfg.get("agent", "work_dir"), ".catalog.json"))  # force a full scan
+        state["catalog_at"] = 0
+        ra.run_once(self.cfg, self.kv, gone, AGENT, state, self.sink, now=10 ** 6)
+        self.assertEqual(len(self.kv.data[ra.CATALOG]), 1)
+
+    def test_job_fails_when_store_unavailable(self):
+        self.write_one()
+        served = ra.build_catalog(self.backend, AGENT)[2]
+        self.submit(H06, H06 + HOUR)
+        gone = ra.FilesystemBackend(self.dumps, mount=self.dumps)
+        ra.process_jobs(self.cfg, gone, self.kv, AGENT, served, self.sink)
+        t = self.task()
+        self.assertEqual(t["status"], "failed")
+        self.assertIn("not mounted", t["message"])
+
+
+class CountingScandir:
+    """Wraps os.scandir: counts directory listings and stat() calls on their entries."""
+
+    def __init__(self):
+        self.real = os.scandir
+        self.listed, self.stats = [], 0
+
+    def __call__(self, path):
+        self.listed.append(os.path.relpath(path, self.root))
+        outer = self
+
+        class Entry:
+            def __init__(self, e):
+                self.e = e
+                self.name, self.path = e.name, e.path
+
+            def is_dir(self, **kw):
+                return self.e.is_dir(**kw)
+
+            def is_file(self, **kw):
+                return self.e.is_file(**kw)
+
+            def stat(self, **kw):
+                outer.stats += 1
+                return self.e.stat(**kw)
+
+        class It:
+            def __init__(self, it):
+                self.it = it
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.it.close()
+
+            def __iter__(self):
+                return (Entry(e) for e in self.it)
+
+        return It(self.real(path))
+
+
+class TestListing(Base):
+    """On a network mount (S3 through FUSE) every lookup or stat can be a request, so the
+    archive is read with one listing per directory and one stat per data file, and
+    never by probing paths that may not exist."""
+
+    def listing(self, fn):
+        from unittest import mock
+        counter = CountingScandir()
+        counter.root = self.dumps
+
+        def no_probe(*a, **kw):
+            raise AssertionError("path probe on the archive")
+        with mock.patch.object(ra.os, "scandir", counter), \
+                mock.patch.object(ra.os.path, "isdir", no_probe), \
+                mock.patch.object(ra.os.path, "isfile", no_probe), \
+                mock.patch.object(ra.os.path, "exists", no_probe), \
+                mock.patch.object(ra.os.path, "getsize", no_probe), \
+                mock.patch.object(ra.os, "listdir", no_probe):
+            out = fn()
+        return out, counter
+
+    def test_full_walk_lists_each_directory_once_and_stats_only_data_files(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        self.write_hour(H06 + HOUR, [event(H06 + HOUR + 1)], st="other")
+        sp = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd")
+        open(os.path.join(sp, "README.txt"), "w").close()
+        open(os.path.join(sp, "events_partial.tmp"), "w").close()
+        os.makedirs(os.path.join(self.dumps, "lost+found"))
+        out, c = self.listing(lambda: list(self.backend.walk()))
+        self.assertEqual(sorted(st for st, *_ in out), ["other", "splunkd"])
+        self.assertEqual(c.stats, 2)
+        self.assertEqual(sorted(c.listed), sorted([
+            ".", "year=2026", "year=2026/month=11", "year=2026/month=11/day=19",
+            "year=2026/month=11/day=19/sourcetype=splunkd",
+            "year=2026/month=11/day=19/sourcetype=other"]))
+
+    def test_partition_listing_reads_only_the_path_to_the_day(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        self.write_hour(H06 + 24 * HOUR, [event(H06 + 24 * HOUR + 1)])
+        out, c = self.listing(lambda: self.backend.list_partition(datetime.date(2026, 11, 19), "splunkd"))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(c.stats, 1)
+        self.assertEqual(c.listed, ["year=2026", "year=2026/month=11", "year=2026/month=11/day=19",
+                                    "year=2026/month=11/day=19/sourcetype=splunkd"])
+
+    def test_missing_day_costs_one_listing(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        out, c = self.listing(lambda: self.backend.list_partition(datetime.date(2025, 1, 1), "splunkd"))
+        self.assertEqual((out, c.listed), ([], ["year=2025"]))
+
+    def test_unpadded_and_padded_day_directories(self):
+        for month, day in (("1", "5"), ("01", "05")):
+            p = os.path.join(self.dumps, "year=2026", "month=" + month, "day=" + day, "sourcetype=splunkd")
+            os.makedirs(p)
+            t = 1767571200 + (0 if month == "1" else HOUR)  # 2026-01-05 UTC
+            with open(os.path.join(p, "events_%d_%d_0_000000_%s.ndjson" % (t + HOUR, t, GUID)), "w") as f:
+                f.write(json.dumps(event(t + 1)) + "\n")
+        day = datetime.date(2026, 1, 5)
+        self.assertEqual(len(self.backend.list_partition(day, "splunkd")), 2)
+        self.assertEqual(len(list(self.backend.walk([day]))), 2)
+        self.assertEqual(len(list(self.backend.walk())), 2)
 
 
 if __name__ == "__main__":

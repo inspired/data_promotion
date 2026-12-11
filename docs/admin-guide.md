@@ -4,6 +4,7 @@ How to install Data Promotion, connect your forwarders, and keep promotions out 
 
 - [How it works](#how-it-works)
 - [Install](#install)
+- [Edge archives in S3](#edge-archives-in-s3)
 - [Ingest Actions rules](#ingest-actions-rules)
 - [Add-on settings](#add-on-settings)
 - [Operating at scale](#operating-at-scale)
@@ -33,11 +34,11 @@ There are two apps:
 | App | Runs on | Does |
 |---|---|---|
 | `promotion_control` | Search Head | The Data Promotion page, the [REST API](api.md) it uses (also for SOAR and scripts), the KV store collections for jobs, forwarders and the catalog, and the searches that track jobs. |
-| `TA-promotion_agent` | Every Heavy Forwarder with an edge archive | A Python scripted input (standard library only; S3 through the AWS CLI). It reports what the archive holds and promotes from it. |
+| `TA-promotion_agent` | Every Heavy Forwarder with an edge archive | A Python scripted input (standard library only; an archive in S3 is read through a read-only mount). It reports what the archive holds and promotes from it. |
 
 Each forwarder tells the Search Head what its edge archive holds, but never sends event contents until you promote them:
 
-- **Catalog**: files, bytes and time span per sourcetype and UTC day. Refreshed every 15 minutes from the last two UTC days; the whole archive is listed again once a day. Changes to older days (late data, files removed by retention, old files copied into the archive) show after that daily scan; a new forwarder, or a changed `fs_root` or `s3_uri`, gets a full scan at once. To scan at once otherwise, delete `.catalog.json` in the add-on's `work_dir`.
+- **Catalog**: files, bytes and time span per sourcetype and UTC day. Refreshed every 15 minutes from the last two UTC days; the whole archive is listed again once a day. Changes to older days (late data, files removed by retention, old files copied into the archive) show after that daily scan; a new forwarder, or a changed `fs_root`, gets a full scan at once. To scan at once otherwise, delete `.catalog.json` in the add-on's `work_dir`.
 - **Field sample**: from the first events of the newest files per sourcetype, the indexes, hosts, sources and indexed field *names* seen there. The page uses them to suggest index filters. Field values and event text are never sent.
 - **Heartbeat**: hostname, versions, backend, totals and `max_bytes_per_job`. Every 5 minutes.
 
@@ -91,7 +92,7 @@ Forwarders never search and never change the job itself; the Search Head owns th
    [control]
    sh_uri = https://sh1.example.com:8089
    ```
-   For an edge archive in S3, set `backend = s3` and `s3_uri = s3://bucket/prefix`. The add-on uses the AWS CLI with its normal credential chain; an instance profile is recommended.
+   For an edge archive in S3, mount the bucket and point `fs_root` at it: see [Edge archives in S3](#edge-archives-in-s3).
 2. Store the Search Head token in the forwarder's credential store, in realm `promotion_agent` with the name `sh_token`:
    ```sh
    curl -k -u admin https://localhost:8089/servicesNS/nobody/TA-promotion_agent/storage/passwords \
@@ -110,6 +111,70 @@ Install both apps on the same instance. You don't need the service account, the 
 [agent]
 fs_root = /data/ingest-actions
 ```
+
+## Edge archives in S3
+
+The add-on reads every edge archive as a directory. When a forwarder's Ingest Actions destination is S3, mount the bucket **read-only** on that forwarder and point `fs_root` at the archive in it. Use [Mountpoint for Amazon S3](https://github.com/awslabs/mountpoint-s3) (`mount-s3`): it is built for reading large files from start to end, which is how the add-on reads them. s3fs-fuse and `rclone mount` work too.
+
+### One forwarder per archive
+
+Each forwarder promotes every file it can see under `fs_root`. If several forwarders with the add-on mount the same bucket and prefix, each one promotes every file, and every event is indexed once per forwarder. Do one of these:
+
+- **A prefix per forwarder** (recommended). Point each forwarder's Ingest Actions S3 destination at its own prefix, such as `s3://edge-archive/<site>/`, and mount only that prefix. Each forwarder then promotes its own data, through its own outputs, at the same time as the others.
+- **One reader.** Forwarders without the add-on write to a shared prefix, and a single forwarder with the add-on mounts it and promotes for all of them. Jobs can still select the writing forwarders by GUID, since the GUID is in each file name.
+
+### Mount the bucket
+
+1. Install `mount-s3` on the forwarder.
+2. Give the forwarder's credentials read access: `s3:ListBucket` on the bucket and `s3:GetObject` on the archive's prefix. Mountpoint finds credentials the way the AWS CLI does; an instance profile is recommended.
+3. Mount at boot, for example with a systemd unit:
+   ```ini
+   # /etc/systemd/system/edge-archive.service
+   [Unit]
+   Description=Edge archive in S3 (read-only)
+   Wants=network-online.target
+   After=network-online.target
+
+   [Service]
+   Type=simple
+   ExecStart=/usr/bin/mount-s3 --foreground --read-only --allow-other \
+       --metadata-ttl 300 --prefix site1/ edge-archive /mnt/edge-archive
+   ExecStop=/usr/bin/fusermount -u /mnt/edge-archive
+   Restart=on-failure
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+   - `--read-only`: the add-on never writes to the archive.
+   - `--allow-other`: Splunk runs as another user than the mount. Started as a non-root user, this also needs `user_allow_other` in `/etc/fuse.conf`. Instead, `--uid` and `--gid` can give the files to the Splunk user.
+   - `--metadata-ttl 300`: archive files are written once and never change, so their sizes can be cached. This saves requests when the add-on lists a directory and then reads the sizes of its files.
+   - `--prefix`: the archive's prefix, with a trailing `/`. Leave it out to mount the whole bucket.
+   - Add `--region` if Mountpoint can't find the bucket's region.
+
+   Check the flags against `mount-s3 --help` for your version. Mountpoint also supports `/etc/fstab`; see its documentation.
+4. Point the add-on at the mount, in `local/promotion_agent.conf`:
+   ```ini
+   [agent]
+   fs_root = /mnt/edge-archive
+   fs_mount = /mnt/edge-archive
+   ```
+   When the archive is in a directory of the mount, `fs_root` is that directory and `fs_mount` stays the mount point.
+
+### When the mount is down
+
+Always set `fs_mount` for a mounted archive. An unmounted mount point is an empty directory, and to the add-on that would look like an empty archive. It would remove the forwarder's catalog from the Search Head and end every job with "no files in this time range". With `fs_mount` set, the add-on checks the mount on every run. While the mount is down, it publishes no catalog, so **Available data** keeps the last one, and job tasks fail with `edge archive not mounted`. The add-on also stops at an archive directory it can't read, rather than skipping it.
+
+### Listing cost
+
+The add-on reads an archive with one listing per directory on the way to the data, and one stat per data file for its size. It never tries names that may not exist. On S3, a listing is one `ListObjectsV2` request per 1,000 entries. A stat can add a `HeadObject` request unless Mountpoint has the size cached. Promoting a file reads it once from start to end.
+
+Every 15 minutes the catalog lists only the last two UTC days. The daily full scan lists the whole archive, and the forwarder picks up jobs only after the scan is done. Before you rely on a mounted archive, time a full listing as the Splunk user:
+
+```sh
+time find /mnt/edge-archive -name 'events_*' -printf '%s\n' | wc -l
+```
+
+This makes the same listings and stats as a full scan. If it takes many minutes, raise `catalog_full_scan_interval`, for example to `604800` (weekly). Older days then pick up late changes, such as files removed by retention, less often.
 
 ## Ingest Actions rules
 
@@ -157,10 +222,8 @@ All settings, with defaults and explanations, are in [`TA-promotion_agent/defaul
 
 | Setting | Default | What it does |
 |---|---|---|
-| `backend` | `filesystem` | `filesystem` or `s3`. |
-| `fs_root` | | Root of the Ingest Actions file system destination. |
-| `s3_uri` | | `s3://bucket/prefix` for an edge archive in S3. |
-| `aws_cli` | `/usr/local/bin/aws` | Path to the AWS CLI. |
+| `fs_root` | | Root of the edge archive: the Ingest Actions file system destination, or the archive in a mounted bucket. |
+| `fs_mount` | | Mount point that holds `fs_root`. While it isn't mounted, the add-on reads nothing. Set it for every network or FUSE mount; see [When the mount is down](#when-the-mount-is-down). |
 | `max_bytes_per_job` | 50 GiB | Most archive data (as stored, often compressed) a forwarder reads for one job. Over it, the task fails before reading anything. The forwarder reports it in its heartbeat, and the page warns, by forwarder, before a job would exceed it. Forwarders with an add-on before 2.2.0 are assumed to use the default. |
 | `min_free_bytes` | 10 GiB | Disk space the add-on always leaves free. Checked before every file and while writing. |
 | `max_staged_bytes` | 2 GiB | Most uncompressed data waiting in the staging directory. Above it, the add-on waits for the forwarder to send what is staged before it reads the next file. |
@@ -171,7 +234,6 @@ All settings, with defaults and explanations, are in [`TA-promotion_agent/defaul
 | `catalog_full_scan_interval` | 86400 | Seconds between listings of the whole archive. Each one also rewrites every catalog row on the Search Head. |
 | `sample_files` | 3 | Newest files per sourcetype to sample. `0` turns sampling off. |
 | `sample_lines` | 200 | Events read from each sampled file. |
-| `sample_bytes` | 1 MiB | S3 only: most bytes fetched from a sampled object. |
 | `sh_uri` | | Search Head management URI. Empty on an all-in-one instance. |
 | `verify_ssl`, `ca_file` | `true`, | Certificate checks for the Search Head. |
 
@@ -184,7 +246,7 @@ Ingest Actions writes to each forwarder's own disk or bucket, so every such forw
 - **Identity.** Each forwarder reads its server GUID and name and registers itself. Forwarders that never registered are named from indexer metrics by the hourly **Promotion - Forwarder names** search.
 - **Targeting.** A job selects all forwarders or a list of GUIDs. Only forwarders that hold matching data take part.
 - **Progress.** A job is `running` until every expected forwarder has finished. Forwarders that fail or don't report within 30 minutes make it `incomplete`, with the reason.
-- **Catalog size.** The catalog has a row per forwarder, sourcetype and UTC day, so years of data across many sourcetypes reach hundreds of thousands of rows. Between daily full scans a forwarder lists only the newest days and writes only rows that changed, so a quiet archive costs the KV store nothing and S3 a few listings. The cache behind this is `.catalog.json` in `work_dir`, a few MB per 20,000 days × sourcetypes.
+- **Catalog size.** The catalog has a row per forwarder, sourcetype and UTC day, so years of data across many sourcetypes reach hundreds of thousands of rows. Between daily full scans a forwarder lists only the newest days and writes only rows that changed, so a quiet archive costs the KV store nothing and a mounted bucket a few listings. The cache behind this is `.catalog.json` in `work_dir`, a few MB per 20,000 days × sourcetypes.
 - **Load.** Every forwarder checks the Search Head KV store for jobs once per scripted-input interval (30 seconds). With thousands of forwarders, set `interval = 60` for `[script://./bin/promotion_agent.py]` in the add-on's `local/inputs.conf`.
 
 ## Limits and things to know
@@ -205,6 +267,7 @@ Ingest Actions writes to each forwarder's own disk or bucket, so every such forw
 |---|---|
 | A forwarder is **Not registered** or **Not reporting** | `index=_internal source=*promotion_agent.log` on that forwarder: `sh_uri`, the stored token, and that the forwarder can reach the Search Head's management port. |
 | A job stays `pending`, then `failed` | No forwarder picked it up within 30 minutes. Check that the forwarders holding the data are **Reporting**. |
+| A forwarder's catalog stops updating, it shows **Not reporting**, or its tasks fail with `edge archive not mounted` | The mount at `fs_mount` is down. Check the mount's service on that forwarder, for example `systemctl status edge-archive`. The add-on resumes on its next run after the mount is back. |
 | A job ends `incomplete` | The job's message says which forwarders failed or which events are missing. Open the job for progress per forwarder. |
 | Indexed count stays below promoted | The app owner may not be able to search the target index, or the destination index doesn't exist on the indexers. |
 | The page or the API answers `403` | The user or service account lacks the `promote_data` capability: give it the `promotion_user` role. |

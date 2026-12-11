@@ -1,8 +1,13 @@
 [agent]
-backend = <filesystem|s3>
+backend = filesystem
+* The only backend. backend = s3 was removed in 3.0.0 and stops the agent with an error:
+  mount the bucket read-only and point fs_root at it.
 fs_root = <path>
-s3_uri = <s3://bucket/prefix>
-aws_cli = <path>
+* Root of the edge archive (Ingest Actions layout), on a local disk or a mount.
+fs_mount = <path>
+* Optional. Mount point that holds fs_root (fs_root itself or a parent directory). When
+  set and not mounted, the agent reads nothing: catalog publishes are skipped and job tasks
+  fail. Set it for every network or FUSE mount.
 work_dir = <path>
 staging_dir = <path>
 * Must be inside $SPLUNK_HOME/var/spool/splunk (Splunk's built-in stash_hec input) and on
@@ -29,8 +34,6 @@ sample_files = <integer>
 * Newest files per sourcetype whose first events are sampled with each catalog publish.
   0 turns field sampling off.
 sample_lines = <integer>
-sample_bytes = <integer>
-* S3 backend only: bytes read from the start of each sampled object.
 sample_max_values = <integer>
 tag_events = <boolean>
 heartbeat_interval = <integer>
