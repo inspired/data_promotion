@@ -12,7 +12,7 @@ Temporary; Task 8 deletes this file. Fill in the **Result** lines.
 
 **Pass:** the TimeCapsule playbook is offered in the Playbook block, runs on the same finding to the end (investigation and its notes exist), and `atc_done` is logged.
 
-**Result:**
+**Result:** 2026-12-11: *Historical Threat Match Response* is offered in the Playbook block's picker. Run on a finding not yet confirmed.
 
 ## 2. Polling loop code
 
