@@ -1,5 +1,6 @@
 """What each action does, over a PromotionClient. Returns plain dicts; app.py maps them to outputs."""
 
+import json
 import re
 from dataclasses import asdict
 from typing import Any
@@ -185,6 +186,21 @@ def estimate(
     }
 
 
+SELECT_HELP = "select must be a JSON list of {forwarder, index, earliest, latest}"
+
+
+def parse_select(value: list[dict] | str) -> list[dict]:
+    """A select parameter (JSON text or a list) -> a non-empty list of slice objects."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as e:
+            raise ActionFailure(f"{SELECT_HELP}: {e}") from None
+    if not isinstance(value, list) or not value or not all(isinstance(s, dict) for s in value):
+        raise ActionFailure(SELECT_HELP)
+    return value
+
+
 def promote(
     client: PromotionClient,
     sourcetype: str,
@@ -195,15 +211,25 @@ def promote(
     target_index: str | None = None,
     dry_run: bool = False,
     reject_over_limit: bool = False,
+    select: list[dict] | str | None = None,
 ) -> dict:
-    guids, resolved, start, end = _selection(client, forwarders, earliest, latest)
-    body: dict[str, Any] = {
-        "sourcetype": sourcetype,
-        "forwarders": "*" if guids == ["*"] else guids,
-        "earliest": start,
-        "latest": end,
-    }
-    if index_filter:
+    if select:
+        slices = parse_select(select)
+        if any(str(v or "").strip() for v in (forwarders, earliest, index_filter)):
+            raise ActionFailure(
+                "select replaces forwarders, earliest, latest and index_filter: leave them empty"
+            )
+        guids, resolved = sorted({str(s.get("forwarder")) for s in slices}), []
+        body: dict[str, Any] = {"sourcetype": sourcetype, "select": slices}
+    else:
+        guids, resolved, start, end = _selection(client, forwarders, earliest, latest)
+        body = {
+            "sourcetype": sourcetype,
+            "forwarders": "*" if guids == ["*"] else guids,
+            "earliest": start,
+            "latest": end,
+        }
+    if index_filter and not select:
         body["index_filter"] = index_filter
     if target_index:
         body["target_index"] = target_index

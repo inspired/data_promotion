@@ -202,3 +202,64 @@ def test_cancel_conflict(api):
     )
     with pytest.raises(ActionFailure, match="409 job is already completed"):
         h.cancel_job(client, "J")
+
+
+SLICE = {"forwarder": OSL, "index": "main", "earliest": 1795600800, "latest": 1795604400}
+
+
+def test_promote_with_select_posts_select_only(api):
+    client, rec = api({("POST", "jobs"): CREATED})
+    out = h.promote(
+        client,
+        sourcetype="splunkd",
+        forwarders=None,
+        earliest=None,
+        select='[{"forwarder": "%s", "index": "main", "earliest": 1795600800, "latest": 1795604400}]'
+        % OSL,
+        reject_over_limit=True,
+    )
+    assert rec.bodies() == [
+        {
+            "sourcetype": "splunkd",
+            "select": [SLICE],
+            "dry_run": False,
+            "reject_over_limit": True,
+        }
+    ]
+    assert [r.method for r in rec.requests] == ["POST"]
+    assert out["job_id"] == "J1"
+    assert out["resolved"] == []
+
+
+def test_promote_select_as_list_and_target_index(api):
+    client, rec = api({("POST", "jobs"): CREATED})
+    h.promote(client, "splunkd", None, None, select=[SLICE], target_index="promoted")
+    assert rec.bodies()[0]["select"] == [SLICE]
+    assert rec.bodies()[0]["target_index"] == "promoted"
+
+
+@pytest.mark.parametrize("bad", ["not json", "[]", '{"a": 1}', "[1]"])
+def test_promote_select_bad_value_never_posts(api, bad):
+    client, rec = api({("POST", "jobs"): CREATED})
+    with pytest.raises(ActionFailure, match="select"):
+        h.promote(client, "splunkd", None, None, select=bad)
+    assert rec.requests == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"forwarders": "hf-osl-0001"}, {"earliest": "-1h"}, {"index_filter": "main"}],
+)
+def test_promote_select_with_other_fields_refused(api, extra):
+    client, rec = api({("POST", "jobs"): CREATED})
+    kw = {"forwarders": None, "earliest": None, **extra}
+    with pytest.raises(ActionFailure, match="select"):
+        h.promote(client, "splunkd", select=[SLICE], **kw)
+    assert rec.requests == []
+
+
+def test_promote_without_select_still_requires_forwarders(api):
+    client, rec = api({("GET", "forwarders"): FWD})
+    with pytest.raises(ActionFailure):
+        h.promote(client, sourcetype="splunkd", forwarders=None, earliest="-1h")
+    assert all(r.method == "GET" for r in rec.requests)

@@ -1,6 +1,6 @@
 [project]
 name = "data_promotion_soar"
-version = "1.0.0"
+version = "1.1.0"
 description = "Promote edge archive data into Splunk with Data Promotion"
 license = "Apache-2.0"
 requires-python = ">=3.13, <3.16, !=3.14.*"

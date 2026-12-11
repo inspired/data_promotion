@@ -313,6 +313,24 @@ class SelectionParams(Params):
 
 
 class PromoteParams(SelectionParams):
+    forwarders: str | None = Param(
+        description=FORWARDERS_HELP + " Leave empty with select.",
+        primary=True,
+        cef_types=["host name"],
+        allow_list=True,
+        default=None,
+    )
+    earliest: str | None = Param(
+        description="Start of the range. " + TIME_HELP + " Leave empty with select.",
+        default=None,
+    )
+    select: str | None = Param(
+        description=(
+            "JSON list of {forwarder, index, earliest, latest} slices to promote; replaces "
+            "forwarders, earliest, latest and index_filter. Only for TA-promotion_agent 3.0.0 and later."
+        ),
+        default=None,
+    )
     index_filter: str | None = Param(
         description="Original indexes to promote; * wildcards allowed (default *)"
     )
@@ -416,6 +434,7 @@ def promote_data(
             target_index=params.target_index,
             dry_run=params.dry_run,
             reject_over_limit=params.reject_over_limit,
+            select=params.select,
         )
     for warning in out["warnings"]:
         logger.warning(warning)
