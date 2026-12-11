@@ -12,7 +12,7 @@ Temporary; Task 8 deletes this file. Fill in the **Result** lines.
 
 **Pass:** the TimeCapsule playbook is offered in the Playbook block, runs on the same finding to the end (investigation and its notes exist), and `atc_done` is logged.
 
-**Result:** 2026-12-11: *Historical Threat Match Response* is offered in the Playbook block's picker. Run on a finding not yet confirmed.
+**Result:** 2026-12-11: *Historical Threat Match Response* is offered in the Playbook block's picker. Run on a finding (container 4306): `atc_done` logged and the container lists an investigation afterwards. Pass.
 
 ## 2. Polling loop code
 
@@ -46,6 +46,8 @@ def get_job_1(action=None, success=None, container=None, results=None, handle=No
     return
 ```
 
+`max_ttl` changed to 5400 by the user, so it is the loop's overall limit in seconds.
+
 Notes: `max_ttl` defaults to 600 (likely 10 minutes for the whole loop, shorter than 90 x 60 s); the
 wrapper sets it to cover 90 iterations. With several job IDs in `parameters`, whether `is True` needs
 every result final is unknown; the wrapper checks that itself.
@@ -61,3 +63,9 @@ phantom.debug(container)
 ```
 
 **Result:** which one gives the investigation ID (the `id` that **add finding or investigation note** takes)?
+
+**Result:** 2026-12-11: both datapaths return `None`. The container's data holds the ID:
+`data.investigation_id` is `null`, `data.investigation_ids` is `["b2f37ba2-8a08-43cb-9fdf-3bbd512a3b47"]`;
+`data.finding_id` is the finding's ID. The wrapper reloads the container after the child
+(`phantom.get_container(container["id"])`), takes the last `investigation_ids` entry, and falls back
+to `finding_id` when there is none.
