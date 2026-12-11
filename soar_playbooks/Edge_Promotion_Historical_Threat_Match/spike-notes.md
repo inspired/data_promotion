@@ -18,7 +18,37 @@ Temporary; Task 8 deletes this file. Fill in the **Result** lines.
 
 In the same playbook, add an action block **get job** (Data Promotion asset), enable **Loop**: delay 60 s, at most 90 iterations, exit when `action_result.data.*.is_final == true`. Save, then export the playbook (or open it in the Python editor).
 
-**Result:** paste the generated code of that block and its callback here.
+**Result:** 2026-12-11, the block (the callback `loop_get_job_1` is still needed):
+
+```python
+@phantom.playbook_block()
+def get_job_1(action=None, success=None, container=None, results=None, handle=None, filtered_artifacts=None, filtered_results=None, custom_function=None, loop_state_json=None, **kwargs):
+    phantom.debug("get_job_1() called")
+    parameters = []
+    parameters.append({
+        "job_id": "",
+    })
+    if not loop_state_json:
+        # Loop state is empty. We are creating a new one from the inputs
+        loop_state_json = {
+            # Looping configs
+            "current_iteration": 1,
+            "max_iterations": 90,
+            "conditions": [
+                ["get_job_1:action_result.data.*.is_final", "is True", "undefined"]
+            ],
+            "max_ttl": 600,
+            "delay_time": 60,
+        }
+    # Load state from the JSON passed to it
+    loop_state = phantom.LoopState(state=loop_state_json)
+    phantom.act("get job", parameters=parameters, name="get_job_1", assets=["splunk1"], callback=loop_get_job_1, loop_state=loop_state.to_json())
+    return
+```
+
+Notes: `max_ttl` defaults to 600 (likely 10 minutes for the whole loop, shorter than 90 x 60 s); the
+wrapper sets it to cover 90 iterations. With several job IDs in `parameters`, whether `is True` needs
+every result final is unknown; the wrapper checks that itself.
 
 ## 3. The investigation's ID after the child finishes
 
