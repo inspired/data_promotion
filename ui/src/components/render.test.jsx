@@ -121,6 +121,42 @@ test('JobPanel shows details and actions', async () => {
     expect(text()).toContain('Count now');
 });
 
+const G = '5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8';
+const slices = [
+    { forwarder: G, index: '_internal', earliest: 1795042800, latest: 1795046400 },
+    { forwarder: G, index: 'main', earliest: 1795050000, latest: 1795053600 },
+];
+
+test('JobPanel lists the selection', async () => {
+    const { text } = await render(<JobPanel job={{ ...job, select: JSON.stringify(slices), select_count: 2 }}
+        nameByGuid={{ [G]: 'hf-osl-0001' }} onClose={() => {}} onChanged={() => {}} />);
+    expect(text()).toContain('Selection');
+    expect(text()).toContain('2 slices');
+    expect(text()).toContain('hf-osl-0001 · main · 2026-11-19 01:00:00 → 2026-11-19 02:00:00 UTC');
+});
+
+test('JobPanel: a selection that does not parse shows its count', async () => {
+    const { text } = await render(<JobPanel job={{ ...job, select: '{oops', select_count: 3 }}
+        onClose={() => {}} onChanged={() => {}} />);
+    expect(text()).toContain('3 slices');
+});
+
+test('JobPanel without a selection shows no Selection row', async () => {
+    const { text } = await render(<JobPanel job={job} onClose={() => {}} onChanged={() => {}} />);
+    expect(text()).not.toContain('Selection');
+});
+
+test('JobPanel: Promote again resends the selection', async () => {
+    submitPromotion.mockClear();
+    await render(<JobPanel job={{ ...job, select: JSON.stringify(slices), select_count: 2 }}
+        onClose={() => {}} onChanged={() => {}} />);
+    const open = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Promote again');
+    await act(async () => { open.click(); });
+    const buttons = [...document.querySelectorAll('button')].filter((b) => b.textContent === 'Promote again');
+    await act(async () => { buttons[buttons.length - 1].click(); });
+    expect(submitPromotion).toHaveBeenCalledWith({ sourcetype: 'splunkd', targetIndex: undefined, select: slices });
+});
+
 test('JobPanel cancel opens a confirm dialog', async () => {
     const { text } = await render(<JobPanel job={{ ...job, status: 'pending' }} onClose={() => {}} onChanged={() => {}} />);
     const btn = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Cancel job');

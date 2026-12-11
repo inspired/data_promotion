@@ -77,9 +77,10 @@ export const verifyJob = (jobId) => call('GET', `jobs/${enc(jobId)}/verify`);
  * Create a job. earliest/latest: epochs or Splunk time modifiers. forwarders: GUIDs, [] for all.
  * Resolves with { job, estimate, warnings }; rejects with the reason when the job is not valid.
  */
-export const submitPromotion = ({ sourcetype, indexFilter, forwarders, targetIndex, earliest, latest }) => call(
+export const submitPromotion = ({ sourcetype, indexFilter, forwarders, targetIndex, earliest, latest, select }) => call(
     'POST', 'jobs', {
-        body: {
+        // A selection replaces forwarders, range and index filter: the API refuses them together.
+        body: select ? { sourcetype, target_index: targetIndex || '', select } : {
             sourcetype,
             index_filter: indexFilter || '*',
             forwarders: forwarders || [],

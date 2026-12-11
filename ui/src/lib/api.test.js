@@ -33,6 +33,13 @@ test('submits a job as JSON', async () => {
     });
 });
 
+test('submits a selection without forwarders, range or index filter', async () => {
+    global.fetch.mockImplementationOnce(() => respond(201, { job: { job_id: 'j2' }, warnings: [] }));
+    const select = [{ forwarder: 'G1', index: 'main', earliest: 1, latest: 2 }];
+    await submitPromotion({ sourcetype: 'splunkd', targetIndex: '', select });
+    expect(JSON.parse(lastCall().init.body)).toEqual({ sourcetype: 'splunkd', target_index: '', select });
+});
+
 test('API errors reject with the message and field', async () => {
     global.fetch.mockImplementationOnce(() => respond(400, { error: 'no forwarder holds data', field: 'sourcetype' }));
     await expect(submitPromotion({ sourcetype: 'x', earliest: 1, latest: 2 }))

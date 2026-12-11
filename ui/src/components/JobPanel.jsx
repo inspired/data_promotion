@@ -195,6 +195,37 @@ function ForwarderList({ job, nameByGuid }) {
     );
 }
 
+const MAX_LISTED_SLICES = 20;
+
+/** A job's selection ({forwarder, index, earliest, latest} slices), or null if it has none or it does not parse. */
+function parseSelection(job) {
+    if (!job.select) return null;
+    try {
+        const slices = JSON.parse(job.select);
+        return Array.isArray(slices) ? slices : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function SelectionList({ job, slices, nameByGuid }) {
+    const count = slices ? slices.length : num(job.select_count) || 0;
+    const shown = (slices || []).slice(0, MAX_LISTED_SLICES);
+    return (
+        <Stack $gap="small">
+            <Typography as="span">{formatCount(count)} {count === 1 ? 'slice' : 'slices'}</Typography>
+            {shown.map((s) => (
+                <Typography as="span" key={`${s.forwarder}|${s.index}|${s.earliest}`}>
+                    {`${nameByGuid[s.forwarder] || s.forwarder} · ${s.index} · ${formatRange(s.earliest, s.latest)}`}
+                </Typography>
+            ))}
+            {slices && slices.length > shown.length && (
+                <Typography as="span" color="muted">and {formatCount(slices.length - shown.length)} more</Typography>
+            )}
+        </Stack>
+    );
+}
+
 /** Side panel with job details and actions (cancel, promote again, verify). */
 export default function JobPanel({ job, nameByGuid = {}, onClose, onChanged }) {
     const [confirm, setConfirm] = useState(null); // 'cancel' | 'again'
@@ -226,8 +257,13 @@ export default function JobPanel({ job, nameByGuid = {}, onClose, onChanged }) {
         onChanged();
     });
 
+    const slices = parseSelection(job);
     const doAgain = perform(async () => {
-        const { job: again } = await submitPromotion({
+        const { job: again } = await submitPromotion(slices ? {
+            sourcetype: job.sourcetype,
+            targetIndex: job.target_index,
+            select: slices,
+        } : {
             sourcetype: job.sourcetype,
             indexFilter: job.index_filter || '*',
             forwarders: parseForwarders(job.forwarders),
@@ -267,6 +303,10 @@ export default function JobPanel({ job, nameByGuid = {}, onClose, onChanged }) {
                     <Description>{job.sourcetype}</Description>
                     <Term>Forwarders</Term>
                     <Description><ForwarderList job={job} nameByGuid={nameByGuid} /></Description>
+                    {job.select && <Term>Selection</Term>}
+                    {job.select && (
+                        <Description><SelectionList job={job} slices={slices} nameByGuid={nameByGuid} /></Description>
+                    )}
                     <Term>Index filter</Term>
                     <Description>{job.index_filter || '*'}</Description>
                     <Term>Destination index</Term>
