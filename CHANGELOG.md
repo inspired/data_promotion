@@ -2,6 +2,13 @@
 
 Each release lists the version of the Search Head app and of the agent add-on. Download them from [Releases](../../releases).
 
+## 3.4.1 (2026-12-21)
+
+`promotion_control` 3.4.1 · `TA-promotion_agent` 3.1.0 · `data_promotion_soar` 1.1.0
+
+### Fixes
+- **New promotion form lines up.** Index filter starts under Time range, and **Promote** is level with the input boxes beside it.
+
 ## 3.4.0 (2026-12-21)
 
 `promotion_control` 3.4.0 · `TA-promotion_agent` 3.1.0 · `data_promotion_soar` 1.1.0
