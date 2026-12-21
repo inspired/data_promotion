@@ -445,7 +445,8 @@ class Api:
     def get_fields(self, q, _):
         st = validate_sourcetype(q.get("sourcetype"))
         rows = self.d.kv_query(FIELDS, {"sourcetype": st},
-                               fields="agent,indexes,indexed_fields,events_sampled,sampled_at")
+                               fields="agent,indexes,indexed_fields,events_sampled,sampled_at,"
+                                      "files_sampled,schema,json_events,raw_events,schema_truncated")
         return 200, {"items": [public(r) for r in rows]}
 
     def get_estimate(self, q, _):

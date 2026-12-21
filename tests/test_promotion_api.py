@@ -31,7 +31,11 @@ class FakeSplunkd:
         if sort:
             field, _, direction = sort.partition(":")
             rows.sort(key=lambda r: r.get(field) or 0, reverse=direction == "-1")
-        return rows[:limit] if limit else rows
+        rows = rows[:limit] if limit else rows
+        if fields:  # like the KV store: only the listed fields, plus _key
+            keep = set(fields.split(",")) | {"_key"}
+            rows = [{k: v for k, v in r.items() if k in keep} for r in rows]
+        return rows
 
     def kv_get(self, coll, key):
         return self.kv.get(coll, key)
@@ -252,6 +256,18 @@ class TestData(ApiBase):
         _, out = self.call("GET", "fields", {"sourcetype": "splunkd"})
         self.assertEqual([r["_key"] for r in out["items"]], ["f"])
         self.assertEqual(self.err("GET", "fields").field, "sourcetype")
+
+    def test_fields_carry_schema(self):
+        self.kv_put(api.FIELDS, {"_key": "f", "agent": GUID, "sourcetype": "splunkd", "events_sampled": 3,
+                                 "schema": '[{"path":"a","types":["string"],"count":3,"truncated":false}]',
+                                 "json_events": 3, "raw_events": 0, "schema_truncated": False,
+                                 "files_sampled": 1, "hosts": ["h1"]})
+        _, out = self.call("GET", "fields", {"sourcetype": "splunkd"})
+        row = out["items"][0]
+        self.assertEqual(row["schema"], '[{"path":"a","types":["string"],"count":3,"truncated":false}]')
+        self.assertEqual((row["json_events"], row["raw_events"], row["schema_truncated"], row["files_sampled"]),
+                         (3, 0, False, 1))
+        self.assertNotIn("hosts", row)
 
 
 class TestEstimate(ApiBase):

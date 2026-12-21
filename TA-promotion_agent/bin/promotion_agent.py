@@ -981,17 +981,20 @@ def publish_fields(kv, cfg, backend, agent, newest, cache, now=None):
     now = int(now or time.time())
     max_lines = cfg.getint("agent", "sample_lines")
     max_values = cfg.getint("agent", "sample_max_values")
+    limits = schema_limits(cfg)
     new_cache, rows = {}, []
     for st, files in sorted(newest.items()):
         names = [n for n, _ in files]
         hit = cache.get(st)
-        if hit and hit.get("files") == names and hit.get("summary"):
+        # A summary without "schema" was written by an older agent: sample it once more.
+        if hit and hit.get("files") == names and "schema" in (hit.get("summary") or {}):
             entry = hit
         else:
             entry = {"files": names, "sampled_at": now,
-                     "summary": sample_sourcetype(backend, files, max_lines, max_values)}
+                     "summary": sample_sourcetype(backend, files, max_lines, max_values, limits)}
         new_cache[st] = entry
-        rows.append(dict(entry["summary"], _key="%s|%s" % (agent["guid"], st),
+        summary = dict(entry["summary"], schema=json.dumps(entry["summary"]["schema"], separators=(",", ":")))
+        rows.append(dict(summary, _key="%s|%s" % (agent["guid"], st),
                          agent=agent["guid"], sourcetype=st,
                          sampled_at=entry.get("sampled_at", now), updated_at=now))
     kv.batch_save(FIELDS, rows)
