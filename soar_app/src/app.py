@@ -327,7 +327,7 @@ class PromoteParams(SelectionParams):
     select: str | None = Param(
         description=(
             "JSON list of {forwarder, index, earliest, latest} slices to promote; replaces "
-            "forwarders, earliest, latest and index_filter. Only for TA-promotion_agent 3.0.0 and later."
+            "forwarders, earliest, latest and index_filter. Only for TA-promotion_agent 3.1.0 and later."
         ),
         default=None,
     )

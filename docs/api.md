@@ -30,7 +30,7 @@ Request bodies are JSON (`Content-Type: application/json`); form-encoded bodies 
 |---|---|---|
 | `GET` | `catalog` | What the edge archives hold, per sourcetype and UTC day. `?sourcetype=` for one; `?forwarder=<GUID>` for one forwarder's rows; `?by=forwarder` for one row per forwarder and sourcetype. |
 | `GET` | `forwarders` | Every forwarder: what it holds, status, add-on version and size limit. `?sourcetype=` for those that hold it. |
-| `GET` | `fields?sourcetype=<st>` | Indexes and indexed fields seen in sampled events, one row per forwarder. |
+| `GET` | `fields?sourcetype=<st>` | Indexes, indexed fields and the schema of JSON events seen in sampled events, one row per forwarder. |
 | `GET` | `estimate` | Size of a promotion before you create it. |
 | `GET` | `jobs` | Jobs, newest first. `?limit=` (default 200, at most 1000), `?status=`. |
 | `POST` | `jobs` | Create a job, or check one with `"dry_run": true`. |
@@ -60,7 +60,7 @@ curl -k -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 | `target_index` | no | Destination index. Empty means each event's original index. The index must exist on the indexers. |
 | `dry_run` | no | `true`: check everything and return the job and estimate, but don't create it. |
 | `reject_over_limit` | no | `true`: refuse the job when a forwarder would read more than its `max_bytes_per_job`. |
-| `select` | no | Promote exact slices instead of one range: a list of `{"forwarder": <GUID>, "index": <name>, "earliest": <epoch>, "latest": <epoch>}`, at most 5,000. An event is promoted when it is inside one of its forwarder's and index's slices (`earliest` included, `latest` excluded). Replaces `forwarders`, `earliest`, `latest` and `index_filter`, which must then be left out; the job's forwarders and range become those of the slices. Refused for forwarders with TA-promotion_agent older than 3.0.0. |
+| `select` | no | Promote exact slices instead of one range: a list of `{"forwarder": <GUID>, "index": <name>, "earliest": <epoch>, "latest": <epoch>}`, at most 5,000. An event is promoted when it is inside one of its forwarder's and index's slices (`earliest` included, `latest` excluded). Replaces `forwarders`, `earliest`, `latest` and `index_filter`, which must then be left out; the job's forwarders and range become those of the slices. Refused for forwarders with TA-promotion_agent older than 3.1.0. |
 
 The answer is `201 Created`:
 
@@ -79,7 +79,7 @@ The answer is `201 Created`:
 
 A job with `select` also carries `select` (the slices, as a JSON string) and `select_count`.
 
-Every promoted event carries two indexed fields: `promote_job=<job id>` and `edge_forwarder=<GUID of the forwarder that wrote the archive file>` (from TA-promotion_agent 3.0.0). To see which hours of a forwarder's data are already in Splunk:
+Every promoted event carries two indexed fields: `promote_job=<job id>` and `edge_forwarder=<GUID of the forwarder that wrote the archive file>` (from TA-promotion_agent 3.1.0). To see which hours of a forwarder's data are already in Splunk:
 
 ```
 | tstats count WHERE edge_forwarder=<GUID> sourcetype=<st> BY _time span=1h index
@@ -133,11 +133,25 @@ A row of `GET forwarders`:
   "guid": "5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8", "hostname": "hf-osl-0001", "label": "hf-osl-0001",
   "status": "reporting", "last_seen": 1796083190, "version": "2.2.0", "max_bytes_per_job": 53687091200,
   "agents": ["5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8"], "sourcetypes": ["pan:traffic", "splunkd"],
-  "days": 30, "files": 1440, "bytes": 812000000000, "earliest": 1793491200, "latest": 1796083200
+  "days": 30, "files": 1440, "bytes": 812000000000, "earliest": 1793491200, "latest": 1796083200,
+  "decompress_missing": []
 }
 ```
 
-`status` is `reporting`, `stale` (no heartbeat for 15 minutes) or `unregistered`.
+`status` is `reporting`, `stale` (no heartbeat for 15 minutes) or `unregistered`. `decompress_missing` lists the formats (`zstd`, `lz4`) the forwarder's archive holds but can't decompress because the command is missing; such files can't be sampled or promoted (since 3.3.0).
+
+A row of `GET fields?sourcetype=<st>`:
+
+```json
+{
+  "agent": "5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8", "indexes": ["main"], "indexed_fields": ["node_guid"],
+  "events_sampled": 600, "files_sampled": 3, "sampled_at": 1796083190,
+  "json_events": 600, "raw_events": 0, "schema_truncated": false,
+  "schema": "[{\"path\":\"user.name\",\"types\":[\"string\"],\"count\":598,\"truncated\":false}]"
+}
+```
+
+`schema` is a JSON string: a list of field paths (`a.b`, `items[].id`), their JSON types, and how many of the `json_events` had each, most common first. `truncated` marks a path that wasn't walked further (too deep, or an object with too many keys); the path `{}` stands for events whose top level is such an object. `schema_truncated` is true when the sample had more paths than the add-on keeps. Rows from add-ons before 3.0.0 have no schema (since 3.3.0).
 
 `GET catalog?by=forwarder` says which forwarders hold which sourcetypes: one row per forwarder and sourcetype, sorted by forwarder. Narrow it with `?sourcetype=` and `?forwarder=<GUIDs>`. Added in 3.1.0.
 

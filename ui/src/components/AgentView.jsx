@@ -7,7 +7,7 @@ import WaitSpinner from '@splunk/react-ui/WaitSpinner';
 import styled from 'styled-components';
 import { variables } from '@splunk/themes';
 import { fetchForwarderCatalog } from '../lib/api';
-import { formatBytes, formatCount, jobsForForwarder, summarizeCatalog } from '../lib/promotion';
+import { formatBytes, formatCount, jobsForForwarder, missingToolMessage, summarizeCatalog } from '../lib/promotion';
 import { Nowrap, Row, Stack } from './Layout';
 import PromotionPlanner from './PromotionPlanner';
 import { AgentStatus } from './Status';
@@ -121,6 +121,9 @@ export default function AgentView({ forwarder, jobs, onClose, onSubmitted, onOpe
                 {forwarder.status === 'stale' && (
                     <Message type="warning">This forwarder has not reported for 15 minutes. A promotion waits up to 30 minutes for it.</Message>
                 )}
+                {(forwarder.decompress_missing || []).map((kind) => (
+                    <Message key={kind} type="warning">{missingToolMessage(kind)}</Message>
+                ))}
                 {forwarder.status === 'unregistered' && (
                     <Message type="warning">This forwarder has not registered, so a promotion may not be picked up.</Message>
                 )}

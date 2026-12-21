@@ -270,14 +270,18 @@ export function sortJobs(jobs) {
 /** Aggregate catalog rows (one per sourcetype+day) into one summary per sourcetype. */
 export function summarizeCatalog(rows) {
     const by = {};
+    const days = {};
     rows.forEach((r) => {
         const st = r.sourcetype;
         if (!st) return;
         const s = by[st] || (by[st] = {
             sourcetype: st, days: 0, files: 0, bytes: 0, firstDay: r.day, lastDay: r.day,
-            earliest: num(r.earliest), latest: num(r.latest),
+            earliest: num(r.earliest), latest: num(r.latest), updated: 0,
         });
-        s.days += 1;
+        // Rows are per forwarder and day: count each day once.
+        (days[st] || (days[st] = new Set())).add(r.day);
+        s.days = days[st].size;
+        s.updated = Math.max(s.updated, num(r.updated_at) || 0);
         s.files += num(r.files) || 0;
         s.bytes += num(r.bytes) || 0;
         if (r.day < s.firstDay) s.firstDay = r.day;
@@ -346,6 +350,34 @@ export function describeForwarders(job, nameByGuid = {}) {
  * { indexes: [{ name, agents }], fields: [{ name, agents }], agents, events, sampledAt }.
  * Values are ranked by how many agents saw them, then by name. null when nothing was sampled.
  */
+/** A promotion_fields schema string -> list of {path, types, count, truncated}; null if unusable. */
+function parseSchema(v) {
+    if (Array.isArray(v)) return v;
+    if (typeof v !== 'string' || !v) return null;
+    try {
+        const list = JSON.parse(v);
+        return Array.isArray(list) ? list : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+/** Merge per-forwarder schemas by path: counts summed, types unioned; most common first. */
+function mergeSchemas(schemas) {
+    const by = new Map();
+    schemas.forEach((list) => list.forEach((r) => {
+        if (!r || typeof r.path !== 'string') return;
+        const m = by.get(r.path) || { path: r.path, types: new Set(), count: 0, truncated: false };
+        asList(r.types).forEach((t) => m.types.add(String(t)));
+        m.count += num(r.count) || 0;
+        m.truncated = m.truncated || r.truncated === true;
+        by.set(r.path, m);
+    }));
+    return [...by.values()]
+        .map((m) => ({ ...m, types: [...m.types].sort() }))
+        .sort((a, b) => b.count - a.count || a.path.localeCompare(b.path));
+}
+
 export function mergeFieldSamples(rows) {
     const sampled = (rows || []).filter((r) => (num(r.events_sampled) || 0) > 0);
     if (!sampled.length) return null;
@@ -355,9 +387,18 @@ export function mergeFieldSamples(rows) {
         return [...m].map(([name, agents]) => ({ name, agents }))
             .sort((a, b) => b.agents - a.agents || a.name.localeCompare(b.name));
     };
+    // Presence is counted against the JSON events of the forwarders whose schema is usable.
+    const withSchema = sampled.map((r) => [r, parseSchema(r.schema)]).filter(([, l]) => l);
+    const schemas = withSchema.map(([, l]) => l);
+    const sum = (key) => withSchema.reduce((t, [r]) => t + (num(r[key]) || 0), 0);
     return {
         indexes: tally('indexes'),
         fields: tally('indexed_fields'),
+        schema: mergeSchemas(schemas),
+        schemaAgents: schemas.length,
+        jsonEvents: sum('json_events'),
+        rawEvents: sum('raw_events'),
+        schemaTruncated: sampled.some((r) => r.schema_truncated === true || r.schema_truncated === 'true' || r.schema_truncated === 1),
         agents: sampled.length,
         events: sampled.reduce((t, r) => t + (num(r.events_sampled) || 0), 0),
         sampledAt: Math.max(...sampled.map((r) => num(r.sampled_at) || 0)),
@@ -373,4 +414,19 @@ export function indexOptions(indexes, typed, limit = 100) {
         match = (name) => re.test(name);
     }
     return (indexes || []).filter((i) => match(i.name)).slice(0, limit);
+}
+
+const TOOL_EXT = { zstd: '.zst', lz4: '.lz4' };
+
+/** The agent's message for a decompression command missing on a forwarder. */
+export function missingToolMessage(kind) {
+    return `${kind} is not installed on this forwarder; its ${TOOL_EXT[kind] || `.${kind}`} files cannot be sampled or promoted. Install ${kind} or set ${kind}_command.`;
+}
+
+/** "412 / 500 · 82 %": how many sampled JSON events had a field. 100 % and 0 % only when exact. */
+export function formatPresence(count, total) {
+    let pct = total ? Math.round((100 * count) / total) : 0;
+    if (pct === 100 && count < total) pct = 99;
+    if (pct === 0 && count > 0) pct = 1;
+    return `${formatCount(count)} / ${formatCount(total)} · ${pct} %`;
 }

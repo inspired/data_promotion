@@ -63,7 +63,7 @@ MAX_JOBS_LISTED = 1000
 # A job's selection: at most this many (forwarder, index, range) slices, and only for
 # forwarders whose add-on understands it.
 MAX_SELECT = 5000
-SELECT_MIN_AGENT_VERSION = (3, 0, 0)
+SELECT_MIN_AGENT_VERSION = (3, 1, 0)
 SELECT_REPLACES = ("forwarders", "earliest", "latest", "index_filter")
 
 log = logging.getLogger("promotion_api")
@@ -289,7 +289,8 @@ def build_forwarders(sources, agents, names, now):
             status = "stale"
         limit = _int(a.get("max_bytes_per_job")) if a else None
         r.update(hostname=hostname, label=hostname or g, status=status, last_seen=last_seen,
-                 version=(a and a.get("agent_version")) or None, max_bytes_per_job=limit)
+                 version=(a and a.get("agent_version")) or None, max_bytes_per_job=limit,
+                 decompress_missing=[str(k) for k in _list((a or {}).get("decompress_missing"))])
         out.append(r)
     out.sort(key=lambda x: x["label"].lower())
     return out
@@ -482,7 +483,8 @@ class Api:
     def get_fields(self, q, _):
         st = validate_sourcetype(q.get("sourcetype"))
         rows = self.d.kv_query(FIELDS, {"sourcetype": st},
-                               fields="agent,indexes,indexed_fields,events_sampled,sampled_at")
+                               fields="agent,indexes,indexed_fields,events_sampled,sampled_at,"
+                                      "files_sampled,schema,json_events,raw_events,schema_truncated")
         return 200, {"items": [public(r) for r in rows]}
 
     def get_estimate(self, q, _):
@@ -587,7 +589,7 @@ class Api:
             old = [(registered.get(a) or {}).get("hostname") or a for a in agents
                    if version_tuple((registered.get(a) or {}).get("agent_version")) < SELECT_MIN_AGENT_VERSION]
             if old:
-                raise ApiError(400, "%s run(s) TA-promotion_agent older than 3.0.0, which cannot promote a "
+                raise ApiError(400, "%s run(s) TA-promotion_agent older than 3.1.0, which cannot promote a "
                                     "selection: upgrade it" % ", ".join(old), "select")
         est = self.estimate(st, fwd, earliest, latest, sources=sources)
         warnings = ["%s would read %d bytes, over its limit of %d (max_bytes_per_job): it will fail "

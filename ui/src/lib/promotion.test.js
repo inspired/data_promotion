@@ -13,6 +13,7 @@ import {
     canCancel,
     formatBytes,
     indexOptions,
+    formatPresence,
     mergeFieldSamples,
     formatCount,
     formatDuration,
@@ -181,6 +182,14 @@ describe('collections', () => {
         expect(out.map((j) => j._key)).toEqual(['b', 'a', 'c']);
     });
 
+    test('summarizeCatalog counts distinct days', () => {
+        const [s] = summarizeCatalog([
+            { agent: 'a1', sourcetype: 'splunkd', day: '2026-11-19', files: 1, bytes: 1, updated_at: 5 },
+            { agent: 'a2', sourcetype: 'splunkd', day: '2026-11-19', files: 1, bytes: 1, updated_at: '9' },
+        ]);
+        expect([s.days, s.files, s.updated]).toEqual([1, 2, 9]);
+    });
+
     test('summarizeCatalog', () => {
         const rows = [
             { sourcetype: 'splunkd', day: '2026-11-19', files: 7, bytes: 100, earliest: 10, latest: 20 },
@@ -242,6 +251,13 @@ test('every status has a tone, an icon and a label', () => {
     expect(agentStatusMeta(undefined).label).toBe('Not registered');
 });
 
+test('formatPresence shows 100 % and 0 % only when exact', () => {
+    expect(formatPresence(23885, 24000)).toBe('23,885 / 24,000 · 99 %');
+    expect(formatPresence(24000, 24000)).toBe('24,000 / 24,000 · 100 %');
+    expect(formatPresence(1, 24000)).toBe('1 / 24,000 · 1 %');
+    expect(formatPresence(200, 400)).toBe('200 / 400 · 50 %');
+});
+
 describe('field samples', () => {
     const rows = [
         { agent: 'a1', indexes: ['main', '_internal'], indexed_fields: ['node_guid'], events_sampled: 200, sampled_at: 10 },
@@ -254,6 +270,38 @@ describe('field samples', () => {
         expect(m.indexes).toEqual([{ name: '_internal', agents: 2 }, { name: 'main', agents: 1 }]);
         expect(m.fields).toEqual([{ name: 'node_guid', agents: 2 }]);
         expect([m.agents, m.events, m.sampledAt]).toEqual([2, 250, 20]);
+    });
+
+    test('merges schema across agents', () => {
+        const m = mergeFieldSamples([
+            { agent: 'a1', events_sampled: 3, json_events: 3, raw_events: 0, schema: '[{"path":"a","types":["string"],"count":3}]' },
+            { agent: 'a2', events_sampled: 9, json_events: 2, raw_events: 7, schema_truncated: true,
+                schema: '[{"path":"a","types":["integer"],"count":2},{"path":"b","types":["null"],"count":1,"truncated":true}]' },
+        ]);
+        expect(m.schema).toEqual([
+            { path: 'a', types: ['integer', 'string'], count: 5, truncated: false },
+            { path: 'b', types: ['null'], count: 1, truncated: true },
+        ]);
+        expect([m.jsonEvents, m.rawEvents, m.schemaTruncated, m.schemaAgents]).toEqual([5, 7, true, 2]);
+    });
+
+    test('presence uses json events', () => {
+        const m = mergeFieldSamples([
+            { agent: 'a1', events_sampled: 10, json_events: '3', raw_events: '7', schema: '[]' },
+        ]);
+        expect([m.events, m.jsonEvents, m.rawEvents]).toEqual([10, 3, 7]);
+    });
+
+    test('bad schema string ignored', () => {
+        const m = mergeFieldSamples([
+            { agent: 'a1', events_sampled: 2, json_events: 2, indexed_fields: ['x'], schema: '{oops' },
+            { agent: 'a2', events_sampled: 2, json_events: 2, indexed_fields: ['x'], schema: '[{"path":"c","types":["string"],"count":2}]' },
+            { agent: 'a3', events_sampled: 2, indexed_fields: ['x'] }, // agent before 3.0.0
+        ]);
+        expect(m.schema.map((r) => r.path)).toEqual(['c']);
+        expect(m.schemaAgents).toBe(1);
+        expect(m.jsonEvents).toBe(2);
+        expect(m.fields).toEqual([{ name: 'x', agents: 3 }]);
     });
 
     test('nothing sampled gives null', () => {

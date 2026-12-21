@@ -53,6 +53,7 @@ import shutil
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
@@ -71,12 +72,13 @@ AGENTS = "promotion_agents"
 ACTIVE_JOB_STATUSES = ["pending", "running"]
 STOP_JOB_STATUSES = ("cancel_requested", "cancelled", "failed", "rejected")
 
-# events_<epoch>_<epoch>_<n>_<seq>_<guid>.ndjson[.gz]
+# events_<epoch>_<epoch>_<n>_<seq>_<guid>.ndjson[.gz|.gzip|.zst|.zstd|.lz4]
 # Observed order is <latest>_<earliest>; we take min/max so order does not matter.
-FILE_RE = re.compile(r"^events_(\d{9,11})_(\d{9,11})_.*\.ndjson(\.gz)?$")
+COMPRESSED_EXT = {".gz": "gzip", ".gzip": "gzip", ".zst": "zstd", ".zstd": "zstd", ".lz4": "lz4"}
+FILE_RE = re.compile(r"^events_(\d{9,11})_(\d{9,11})_.*\.ndjson(?:\.(?:gz|gzip|zst|zstd|lz4))?$")
 # The trailing GUID is the server GUID of the instance that wrote the file (the HF).
 GUID_RE = re.compile(
-    r"_([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\.ndjson(?:\.gz)?$")
+    r"_([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\.ndjson(?:\.(?:gz|gzip|zst|zstd|lz4))?$")
 UNKNOWN_GUID = "UNKNOWN"
 DIR_RE = {
     "year": re.compile(r"^year=(\d{4})$"),
@@ -129,6 +131,12 @@ DEFAULTS = {
         "sample_files": "3",
         "sample_lines": "200",
         "sample_max_values": "100",
+        "schema_max_depth": "8",
+        "schema_max_keys": "50",
+        "schema_max_paths": "500",
+        "schema_max_path_length": "200",
+        "zstd_command": "zstd",
+        "lz4_command": "lz4",
         "tag_events": "true",
         "heartbeat_interval": "300",
         "task_retention_days": "30",
@@ -361,9 +369,107 @@ def _variants(n):
     return list(dict.fromkeys(["%02d" % n, str(n)]))
 
 
+def compression_of(name):
+    """None (plain NDJSON), "gzip", "zstd" or "lz4", from the file name."""
+    return COMPRESSED_EXT.get(os.path.splitext(name)[1].lower())
+
+
+# Decompressed by the forwarder's own command: Python has no zstd or lz4 before 3.14.
+TOOL_EXT = {"zstd": ".zst", "lz4": ".lz4"}
+
+
+def missing_tool_message(kind):
+    return ("%s is not installed on this forwarder; its %s files cannot be sampled or promoted. "
+            "Install %s or set %s_command." % (kind, TOOL_EXT[kind], kind, kind))
+
+
+class MissingTool(Exception):
+    """The command that decompresses a file is not installed (or not where the setting says)."""
+
+    def __init__(self, kind):
+        super().__init__(missing_tool_message(kind))
+        self.kind = kind
+
+
+def resolve_tools(cfg=None):
+    """{"zstd": absolute path or None, "lz4": ...} from zstd_command / lz4_command."""
+    out = {}
+    for kind in TOOL_EXT:
+        cmd = cfg.get("agent", "%s_command" % kind) if cfg else kind
+        out[kind] = shutil.which(cmd) if cmd else None
+    return out
+
+
+class _ToolStream:
+    """A decompressing process's stdout. At the end of the output it waits for the process
+    and raises OSError if it failed (a damaged or cut-off file), from inside the read, as a
+    truncated gzip stream does, so a caller never commits what such a file gave it."""
+
+    def __init__(self, proc, kind):
+        self.proc = proc
+        self.kind = kind
+        self.done = False
+
+    def _finish(self):
+        err = self.proc.stderr.read().decode("utf-8", "replace").strip()
+        rc = self.proc.wait()
+        self.done = True
+        if rc != 0:
+            first = err.splitlines()[0] if err else "exit %d" % rc
+            if first.startswith(self.kind + ": "):
+                first = first[len(self.kind) + 2:]
+            raise OSError("%s: %s" % (self.kind, first))
+
+    def __iter__(self):
+        for line in self.proc.stdout:
+            yield line
+        self._finish()
+
+    def read(self, n=-1):
+        b = self.proc.stdout.read(n)
+        if not b or n < 0:
+            self._finish()
+        return b
+
+
+def _close_tool(proc, stream):
+    """Close the pipes; a process that was not read to the end is stopped."""
+    proc.stdout.close()
+    proc.stderr.close()
+    if not stream.done and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+# Splunk runs scripted inputs with its own libraries first on the search path; the system's
+# zstd / lz4 must load the system's libraries, not Splunk's copies of them.
+_SPLUNK_LIB_VARS = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+
+
+def _tool_env():
+    return {k: v for k, v in os.environ.items() if k not in _SPLUNK_LIB_VARS}
+
+
 @contextlib.contextmanager
-def open_ndjson(path):
-    f = gzip.open(path, "rb") if path.endswith(".gz") else open(path, "rb")
+def open_ndjson(path, tools=None):
+    kind = compression_of(path)
+    if kind in TOOL_EXT:
+        exe = (tools if tools is not None else resolve_tools()).get(kind)
+        if not exe:
+            raise MissingTool(kind)
+        proc = subprocess.Popen([exe, "-dcq", "--", path], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_tool_env())
+        stream = _ToolStream(proc, kind)
+        try:
+            yield stream
+        finally:
+            _close_tool(proc, stream)
+        return
+    f = gzip.open(path, "rb") if kind == "gzip" else open(path, "rb")
     try:
         yield f
     finally:
@@ -393,9 +499,10 @@ class FilesystemBackend:
     parent's listing says which exist, so no name variant is ever tried."""
     name = "filesystem"
 
-    def __init__(self, root, mount=None):
+    def __init__(self, root, mount=None, tools=None):
         self.root = root
         self.mount = mount or None
+        self.tools = tools if tools is not None else resolve_tools()
 
     @property
     def location(self):
@@ -471,7 +578,7 @@ class FilesystemBackend:
 
     @contextlib.contextmanager
     def open(self, handle):
-        with open_ndjson(handle) as f:
+        with open_ndjson(handle, self.tools) as f:
             yield f
 
     def walk(self, days=None):
@@ -510,14 +617,14 @@ def make_backend(cfg):
         r, m = os.path.normpath(root), os.path.normpath(mount)
         if r != m and not r.startswith(m.rstrip("/") + "/"):
             raise ValueError("fs_root %s must be fs_mount %s or a directory inside it" % (root, mount))
-    return FilesystemBackend(root, mount)
+    return FilesystemBackend(root, mount, resolve_tools(cfg))
 
 
 # --------------------------------------------------------------------------- #
 # Catalog and registration
 # --------------------------------------------------------------------------- #
 
-CATALOG_CACHE_VERSION = 1
+CATALOG_CACHE_VERSION = 2  # 2: parts list the compression formats they hold
 
 
 def scan_store(backend, days=None):
@@ -525,7 +632,8 @@ def scan_store(backend, days=None):
 
     Returns (parts, candidates):
     parts:      {"<sourcetype>|<day>": [files, bytes, earliest, latest,
-                                        {writer GUID: [files, bytes, earliest, latest]}]}
+                                        {writer GUID: [files, bytes, earliest, latest]},
+                                        [compression formats, e.g. "zstd"]]}
     candidates: [[latest epoch, name, handle, sourcetype, day]] for every file, used to pick
                 the newest files per sourcetype for field sampling.
     """
@@ -534,7 +642,11 @@ def scan_store(backend, days=None):
         lo, hi = parse_file_range(name)
         day = date.isoformat()
         candidates.append([hi, name, handle, st, day])
-        p = parts.setdefault("%s|%s" % (st, day), [0, 0, lo, hi, {}])
+        p = parts.setdefault("%s|%s" % (st, day), [0, 0, lo, hi, {}, []])
+        kind = compression_of(name)
+        if kind and kind not in p[5]:
+            p[5].append(kind)
+            p[5].sort()
         g = p[4].setdefault(parse_writer_guid(name), [0, 0, lo, hi])
         for acc in (p, g):
             acc[0] += 1
@@ -567,7 +679,7 @@ def catalog_rows(parts, agent, backend_name, now):
     rows, sources = [], {}
     for pkey in sorted(parts):
         st, day = pkey.rsplit("|", 1)
-        files, size, lo, hi, guids = parts[pkey]
+        files, size, lo, hi, guids = parts[pkey][:5]
         rows.append({
             "_key": "%s|%s" % (aguid, pkey), "agent": aguid, "sourcetype": st, "day": day,
             "files": files, "bytes": size, "earliest": lo, "latest": hi,
@@ -678,7 +790,13 @@ def publish_catalog(kv, backend, agent, newest_per_sourcetype=0, cache=None,
         "files": sum(s["files"] for s in sources),
         "bytes": sum(s["bytes"] for s in sources),
         "sourcetypes": sorted({st for s in sources for st in s["sourcetypes"]}),
+        "decompress_missing": missing_tools(backend, {k for p in parts.values() for k in p[5]}),
     }, newest, new_cache
+
+
+def missing_tools(backend, kinds):
+    """The formats among kinds whose decompression command this forwarder lacks."""
+    return sorted(k for k in kinds if k in TOOL_EXT and not backend.tools.get(k))
 
 
 # --------------------------------------------------------------------------- #
@@ -701,15 +819,106 @@ def read_head(f, max_lines):
         yield raw
 
 
+SCHEMA_LIMITS = {"max_depth": 8, "max_keys": 50, "max_paths": 500, "max_path_length": 200}
+
+
+def schema_limits(cfg):
+    return {k: cfg.getint("agent", "schema_" + k) for k in SCHEMA_LIMITS}
+
+
+def json_type(v):
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, int):
+        return "integer"
+    if isinstance(v, float):
+        return "number"
+    if isinstance(v, str):
+        return "string"
+    if isinstance(v, dict):
+        return "object"
+    if isinstance(v, list):
+        return "array"
+    return "null"
+
+
+def event_document(ev):
+    """The event's JSON document (object or array), or None for raw text. Ingest Actions
+    writes the raw event as a string, so a JSON sourcetype holds JSON inside that string."""
+    doc = ev.get("event")
+    if isinstance(doc, str) and doc.lstrip()[:1] in ("{", "["):
+        try:
+            doc = json.loads(doc)
+        except ValueError:
+            return None
+    return doc if isinstance(doc, (dict, list)) else None
+
+
 class FieldSample:
     """Counts what a sample of HEC events of one sourcetype holds. Only the envelope
-    values (index, host, source) and the names of indexed fields are kept: never the
-    event text or indexed field values, which may be data that was kept out of Splunk
-    on purpose."""
+    values (index, host, source), the names of indexed fields and the schema of JSON
+    events (field paths, JSON types, how many events had each) are kept: never the
+    event text or field values, which may be data that was kept out of Splunk on purpose."""
 
-    def __init__(self):
+    def __init__(self, limits=None):
         self.indexes, self.hosts, self.sources, self.fields = {}, {}, {}, {}
         self.events = self.files = 0
+        self.limits = dict(SCHEMA_LIMITS, **(limits or {}))
+        self.schema = {}  # path -> [types set, events, truncated]
+        self.json_events = self.raw_events = 0
+        self.schema_truncated = False
+
+    def _walk(self, doc):
+        """{path: [types, truncated]} for one document, within the limits."""
+        lim, seen, new = self.limits, {}, [0]
+
+        def note(path, v, truncated=False):
+            if len(path) > lim["max_path_length"]:
+                self.schema_truncated = True
+                return False
+            e = seen.get(path)
+            if e is None:
+                if path not in self.schema:
+                    if len(self.schema) + new[0] >= lim["max_paths"]:
+                        self.schema_truncated = True
+                        return False
+                    new[0] += 1
+                e = seen[path] = [set(), False]
+            e[0].add(json_type(v))
+            e[1] = e[1] or truncated
+            return True
+
+        def children(path, v):
+            if isinstance(v, dict):
+                return [((path + "." + k) if path else k, x) for k, x in v.items()]
+            return [(path + "[]", x) for x in v]
+
+        if isinstance(doc, dict) and len(doc) > lim["max_keys"]:
+            # A whole event keyed by data (users, IPs): its keys are data, so none are kept.
+            note("{}", doc, True)
+            return seen
+        stack = [(p, x, 1) for p, x in children("", doc)]
+        while stack:
+            path, v, depth = stack.pop()
+            container = isinstance(v, (dict, list)) and len(v) > 0
+            wide = isinstance(v, dict) and len(v) > lim["max_keys"]
+            deep = container and depth >= lim["max_depth"]
+            if not note(path, v, wide or deep) or not container or wide or deep:
+                continue
+            stack.extend((p, x, depth + 1) for p, x in children(path, v))
+        return seen
+
+    def _add_schema(self, ev):
+        doc = event_document(ev)
+        if doc is None:
+            self.raw_events += 1
+            return
+        self.json_events += 1
+        for path, (types, truncated) in self._walk(doc).items():
+            e = self.schema.setdefault(path, [set(), 0, False])
+            e[0] |= types
+            e[1] += 1
+            e[2] = e[2] or truncated
 
     @staticmethod
     def _inc(d, v):
@@ -732,6 +941,7 @@ class FieldSample:
         if isinstance(fields, dict) and JOB_FIELD in fields:
             return  # output of an earlier promotion; never promoted again
         self.events += 1
+        self._add_schema(ev)
         self._inc(self.indexes, ev.get("index"))
         self._inc(self.hosts, ev.get("host"))
         self._inc(self.sources, ev.get("source"))
@@ -752,13 +962,24 @@ class FieldSample:
             "hosts_truncated": hosts_more, "sources_truncated": sources_more,
             "fields_truncated": fields_more,
             "events_sampled": self.events, "files_sampled": self.files,
+            "schema": [{"path": p, "types": sorted(e[0]), "count": e[1], "truncated": e[2]}
+                       for p, e in sorted(self.schema.items(), key=lambda kv: (-kv[1][1], kv[0]))],
+            "json_events": self.json_events, "raw_events": self.raw_events,
+            "schema_truncated": self.schema_truncated,
         }
 
 
-def sample_sourcetype(backend, files, max_lines, max_values):
+def sample_sourcetype(backend, files, max_lines, max_values, limits=None):
     """Sample the first max_lines events of each (name, handle) in files."""
-    s = FieldSample()
+    s = FieldSample(limits)
+    skipped = set()
     for name, handle in files:
+        kind = compression_of(name)
+        if kind in TOOL_EXT and not backend.tools.get(kind):
+            if kind not in skipped:
+                log.warning("action=sample_skipped tool=%s reason=%s", kind, missing_tool_message(kind))
+                skipped.add(kind)
+            continue
         try:
             with backend.open(handle) as f:
                 for raw in read_head(f, max_lines):
@@ -778,17 +999,20 @@ def publish_fields(kv, cfg, backend, agent, newest, cache, now=None):
     now = int(now or time.time())
     max_lines = cfg.getint("agent", "sample_lines")
     max_values = cfg.getint("agent", "sample_max_values")
+    limits = schema_limits(cfg)
     new_cache, rows = {}, []
     for st, files in sorted(newest.items()):
         names = [n for n, _ in files]
         hit = cache.get(st)
-        if hit and hit.get("files") == names and hit.get("summary"):
+        # A summary without "schema" was written by an older agent: sample it once more.
+        if hit and hit.get("files") == names and "schema" in (hit.get("summary") or {}):
             entry = hit
         else:
             entry = {"files": names, "sampled_at": now,
-                     "summary": sample_sourcetype(backend, files, max_lines, max_values)}
+                     "summary": sample_sourcetype(backend, files, max_lines, max_values, limits)}
         new_cache[st] = entry
-        rows.append(dict(entry["summary"], _key="%s|%s" % (agent["guid"], st),
+        summary = dict(entry["summary"], schema=json.dumps(entry["summary"]["schema"], separators=(",", ":")))
+        rows.append(dict(summary, _key="%s|%s" % (agent["guid"], st),
                          agent=agent["guid"], sourcetype=st,
                          sampled_at=entry.get("sampled_at", now), updated_at=now))
     kv.batch_save(FIELDS, rows)
@@ -825,10 +1049,11 @@ STAGED_SUFFIX = ".stash_hec"
 
 
 def staged_name(name):
-    """events_..._<guid>.ndjson[.gz] -> events_..._<guid>.stash_hec"""
-    for ext in (".gz", ".ndjson"):
-        if name.endswith(ext):
-            name = name[:-len(ext)]
+    """events_..._<guid>.ndjson[.gz|.gzip|.zst|.zstd|.lz4] -> events_..._<guid>.stash_hec"""
+    if compression_of(name):
+        name = os.path.splitext(name)[0]
+    if name.endswith(".ndjson"):
+        name = name[:-len(".ndjson")]
     return name + STAGED_SUFFIX
 
 
@@ -1138,6 +1363,10 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
     files = select_files(backend, sourcetype, earliest, latest, slack, forwarders)
     if selection is not None:
         files = [f for f in files if parse_writer_guid(f[0]) in selection]
+    # Only the files this job reads count: a tool missing for other files is no reason to fail.
+    missing = missing_tools(backend, {compression_of(n) for n, _, _ in files})
+    if missing:
+        raise MissingTool(missing[0])
     total = sum(s for _, s, _ in files)
     log.info("action=task_selected job=%s sourcetype=%s earliest=%d latest=%d forwarders=%s "
              "target_index=%s files=%d bytes=%d", job_id, sourcetype, earliest, latest,

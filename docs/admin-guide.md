@@ -24,10 +24,10 @@ How to install Data Promotion, connect your forwarders, and keep promotions out 
 An **edge archive** is the Ingest Actions file system or S3 destination of one Heavy Forwarder, in the layout Ingest Actions writes:
 
 ```
-<root>/year=YYYY/month=MM/day=DD/sourcetype=<st>/events_<latest>_<earliest>_<n>_<seq>_<HF server GUID>.ndjson[.gz]
+<root>/year=YYYY/month=MM/day=DD/sourcetype=<st>/events_<latest>_<earliest>_<n>_<seq>_<HF server GUID>.ndjson[.gz|.gzip|.zst|.zstd|.lz4]
 ```
 
-Files are hourly partitions in UTC. The GUID at the end of each filename ties a file to the forwarder that wrote it.
+Files are hourly partitions in UTC, uncompressed or compressed as the destination's `compression` setting says (Splunk's default is zstd; see [Compressed archives](#compressed-archives)). The GUID at the end of each filename ties a file to the forwarder that wrote it.
 
 There are two apps:
 
@@ -39,7 +39,7 @@ There are two apps:
 Each forwarder tells the Search Head what its edge archive holds, but never sends event contents until you promote them:
 
 - **Catalog**: files, bytes and time span per sourcetype and UTC day. Refreshed every 15 minutes from the last two UTC days; the whole archive is listed again once a day. Changes to older days (late data, files removed by retention, old files copied into the archive) show after that daily scan; a new forwarder, or a changed `fs_root`, gets a full scan at once. To scan at once otherwise, delete `.catalog.json` in the add-on's `work_dir`.
-- **Field sample**: from the first events of the newest files per sourcetype, the indexes, hosts, sources and indexed field *names* seen there. The page uses them to suggest index filters. Field values and event text are never sent.
+- **Field sample**: from the first events of the newest files per sourcetype, the indexes, hosts, sources and indexed field *names* seen there, and for JSON events their schema: each field's path, its JSON types and how many sampled events had it. The page uses them to suggest index filters and shows the schema when a sourcetype is expanded. Field values and event text are never sent.
 - **Heartbeat**: hostname, versions, backend, totals and `max_bytes_per_job`. Every 5 minutes.
 
 ### A promotion, step by step
@@ -176,6 +176,19 @@ time find /mnt/edge-archive -name 'events_*' -printf '%s\n' | wc -l
 
 This makes the same listings and stats as a full scan. If it takes many minutes, raise `catalog_full_scan_interval`, for example to `604800` (weekly). Older days then pick up late changes, such as files removed by retention, less often.
 
+## Compressed archives
+
+Ingest Actions compresses archive files as the destination's `compression` setting says: `none`, `gzip`, `lz4` or `zstd`, the default. The add-on reads `.gz` and `.gzip` files itself. For `.zst`, `.zstd` and `.lz4` files it runs the forwarder's `zstd` or `lz4` command, so install the one your destinations use on every forwarder with an edge archive:
+
+```sh
+dnf install zstd lz4        # RHEL, Rocky, Amazon Linux
+apt-get install zstd lz4    # Debian, Ubuntu
+```
+
+A scripted input may run with a short `PATH`. If the command is installed elsewhere, set `zstd_command` or `lz4_command` to its absolute path.
+
+Without the command, the forwarder still lists those files in the catalog, but it can't sample or promote them. The **Forwarders** tab shows `zstd missing` next to its status, the forwarder's page says what to install, and a job that needs those files fails before reading anything, with the same message.
+
 ## Ingest Actions rules
 
 Promoted events go through the forwarder's ingest pipeline again, **including its Ingest Actions rulesets**. The rulesets are chosen by sourcetype, and promoted events keep their original sourcetype. So without a change, the ruleset that wrote an event to the edge archive writes it to the archive again, and any filter, mask or drop rules apply to it again.
@@ -234,6 +247,8 @@ All settings, with defaults and explanations, are in [`TA-promotion_agent/defaul
 | `catalog_full_scan_interval` | 86400 | Seconds between listings of the whole archive. Each one also rewrites every catalog row on the Search Head. |
 | `sample_files` | 3 | Newest files per sourcetype to sample. `0` turns sampling off. |
 | `sample_lines` | 200 | Events read from each sampled file. |
+| `schema_max_depth`, `schema_max_keys`, `schema_max_paths`, `schema_max_path_length` | 8, 50, 500, 200 | Limits for the schema of JSON events: nesting depth, keys per object (a wider object, such as a map keyed by IP or user, shows as `object` and isn't walked), paths per sourcetype and characters per path. |
+| `zstd_command`, `lz4_command` | `zstd`, `lz4` | Commands that decompress `.zst`/`.zstd` and `.lz4` files: a name on `PATH` or an absolute path. See [Compressed archives](#compressed-archives). |
 | `sh_uri` | | Search Head management URI. Empty on an all-in-one instance. |
 | `verify_ssl`, `ca_file` | `true`, | Certificate checks for the Search Head. |
 
@@ -259,7 +274,7 @@ Ingest Actions writes to each forwarder's own disk or bucket, so every such forw
 - **Retention.** Events older than the index's `frozenTimePeriodInSecs` are frozen almost immediately. Events older than `MAX_DAYS_AGO` (10000 days for `stash_hec`) may get their timestamps changed.
 - **Input.** The add-on adds no input of its own for promoted events. They go through Splunk's built-in `[batch://$SPLUNK_HOME/var/spool/splunk/...stash_hec]` input, the same one `collect output_format=hec` uses. Don't disable it on the forwarders.
 - **Partitions.** Partitions are in UTC. Month and day directories may be zero-padded or not.
-- **Field sampling** reads only `_raw` and indexed fields, so search-time fields don't show up as suggestions.
+- **Field sampling** reads only `_raw` and indexed fields, so search-time fields don't show up as suggestions. The schema comes from JSON events only, from the first `sample_lines` events of the newest `sample_files` files: fields that appear only in older data, or later in a file, aren't in it.
 
 ## Troubleshooting
 
@@ -268,6 +283,8 @@ Ingest Actions writes to each forwarder's own disk or bucket, so every such forw
 | A forwarder is **Not registered** or **Not reporting** | `index=_internal source=*promotion_agent.log` on that forwarder: `sh_uri`, the stored token, and that the forwarder can reach the Search Head's management port. |
 | A job stays `pending`, then `failed` | No forwarder picked it up within 30 minutes. Check that the forwarders holding the data are **Reporting**. |
 | A forwarder's catalog stops updating, it shows **Not reporting**, or its tasks fail with `edge archive not mounted` | The mount at `fs_mount` is down. Check the mount's service on that forwarder, for example `systemctl status edge-archive`. The add-on resumes on its next run after the mount is back. |
+| A forwarder shows `zstd missing` or `lz4 missing`, or a task fails with `zstd is not installed on this forwarder` | Install the command on that forwarder, or set `zstd_command` / `lz4_command` to its path. See [Compressed archives](#compressed-archives). |
+| A task fails with `zstd: …` or `lz4: …` | That archive file is damaged or cut off. The message names the file. |
 | A job ends `incomplete` | The job's message says which forwarders failed or which events are missing. Open the job for progress per forwarder. |
 | Indexed count stays below promoted | The app owner may not be able to search the target index, or the destination index doesn't exist on the indexers. |
 | The page or the API answers `403` | The user or service account lacks the `promote_data` capability: give it the `promotion_user` role. |

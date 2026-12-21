@@ -25,7 +25,7 @@ A Splunk SOAR app for [Data Promotion](../README.md). Playbooks and analysts can
 | **list forwarders** | Every forwarder: what its edge archive holds, status (`reporting`, `stale`, `unregistered`), add-on version and size limit. Optional `sourcetype`. |
 | **list data** | Which forwarders hold which sourcetypes: one row per forwarder and sourcetype, with hostname, GUID, days, files, bytes and time span (`earliest`, `latest`). Optional `sourcetype` and `forwarder`. `shared_store` means the numbers cover a store shared with other forwarders. |
 | **estimate promotion** | How much a promotion would read, and which forwarders would go over their `max_bytes_per_job`. Nothing is created. |
-| **promote data** | Creates a job and returns its `job_id` at once. With `dry_run`, checks and estimates without creating a job; `job_id` is then empty. With `select`, a JSON list of `{forwarder, index, earliest, latest}` slices, promotes exactly those instead of one range; leave `forwarders`, `earliest` and `index_filter` empty (TA-promotion_agent 3.0.0 or later). |
+| **promote data** | Creates a job and returns its `job_id` at once. With `dry_run`, checks and estimates without creating a job; `job_id` is then empty. With `select`, a JSON list of `{forwarder, index, earliest, latest}` slices, promotes exactly those instead of one range; leave `forwarders`, `earliest` and `index_filter` empty (`promotion_control` 3.4.0 and TA-promotion_agent 3.1.0 or later). |
 | **get job** | Status and progress of a job, with `is_final` and the search for its events (`promote_job=<job id>`). |
 | **get job tasks** | Progress on each forwarder. |
 | **list jobs** | Jobs, newest first. Optional `status` and `limit` (at most 1000). |

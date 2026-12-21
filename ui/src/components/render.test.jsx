@@ -5,7 +5,7 @@ import React from 'react';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import SplunkThemeProvider from '@splunk/themes/SplunkThemeProvider';
-import { ForwardersTable, PartitionsTable } from './Catalog';
+import { ForwardersTable, SourcetypesTable } from './Catalog';
 import NewPromotion from './NewPromotion';
 import JobPanel from './JobPanel';
 import JobsTable from './JobsTable';
@@ -104,10 +104,103 @@ test('JobsTable empty state', async () => {
     expect(text()).toContain('No promotion jobs yet');
 });
 
-test('PartitionsTable renders partitions', async () => {
-    const { text } = await render(<PartitionsTable onPick={() => {}} rows={[{ _key: 'splunkd|2026-11-19', sourcetype: 'splunkd', day: '2026-11-19', files: 7, bytes: 283505189, earliest: 1795068000, latest: 1795093200, backend: 'filesystem', forwarders: 2, updated_at: 1 }]} />);
-    expect(text()).toContain('splunkd');
-    expect(text()).toContain('270.4 MB');
+const stRows = (st, n = 1) => Array.from({ length: n }, (_, i) => ({
+    _key: `${st}|2026-11-1${i}`, sourcetype: st, day: `2026-11-1${i}`, files: 7, bytes: 283505189,
+    earliest: 1795068000, latest: 1795093200, forwarders: 2, updated_at: 1,
+}));
+const stFwd = (st) => [{ guid: 'G1', sourcetypes: [st] }, { guid: 'G2', sourcetypes: [st] }, { guid: 'G3', sourcetypes: ['other'] }];
+const schemaRow = (agent, paths, extra = {}) => ({
+    agent, indexes: ['main'], indexed_fields: ['node_guid'], events_sampled: 200, json_events: 200, raw_events: 0,
+    sampled_at: 1, schema: JSON.stringify(paths), ...extra,
+});
+
+async function expandFirst() {
+    const toggle = document.querySelector('td[data-test="expand"] button');
+    await act(async () => { toggle.click(); });
+    await act(async () => { await Promise.resolve(); });
+}
+
+test('SourcetypesTable renders one row per sourcetype', async () => {
+    const { text } = await render(
+        <SourcetypesTable onPick={() => {}} forwarders={stFwd('splunkd')} rows={[...stRows('splunkd', 2), ...stRows('access')]} />
+    );
+    expect(text()).toContain('2 sourcetypes');
+    expect(text()).toContain('540.7 MB');
+    expect(text()).not.toContain('Day (UTC)');
+    const row = [...document.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('splunkd'));
+    expect(row.textContent).toContain('2'); // forwarders holding splunkd
+});
+
+test('clicking the sourcetype opens the planner', async () => {
+    const onPick = jest.fn();
+    await render(<SourcetypesTable onPick={onPick} forwarders={stFwd('pick')} rows={stRows('pick')} />);
+    const link = [...document.querySelectorAll('a')].find((a) => a.textContent === 'pick');
+    await act(async () => { link.click(); });
+    expect(onPick).toHaveBeenCalledWith('pick');
+});
+
+test('expanding a sourcetype shows its schema', async () => {
+    const paths = [{ path: 'user.name', types: ['string'], count: 200 }, { path: 'deep', types: ['object'], count: 100, truncated: true }];
+    fetchFieldSamples.mockResolvedValueOnce([schemaRow('a1', paths), schemaRow('a2', paths)]);
+    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('json1')} rows={stRows('json1')} />);
+    await expandFirst();
+    expect(fetchFieldSamples).toHaveBeenCalledWith('json1');
+    expect(text()).toContain('user.name');
+    expect(text()).toContain('400 / 400 · 100 %');
+    expect(text()).toContain('200 / 400 · 50 %');
+    expect(text()).toContain('(not expanded)');
+    expect(text()).toContain('Sampled 400 events from 2 forwarders');
+    expect(text()).toContain('node_guid');
+});
+
+test('raw-text sourcetype', async () => {
+    fetchFieldSamples.mockResolvedValueOnce([schemaRow('a1', [], { json_events: 0, raw_events: 200 })]);
+    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('raw1')} rows={stRows('raw1')} />);
+    await expandFirst();
+    expect(text()).toContain('Events are raw text; no JSON fields to show.');
+    expect(text()).toContain('node_guid');
+});
+
+test('mixed raw and JSON events', async () => {
+    fetchFieldSamples.mockResolvedValueOnce([schemaRow('a1', [{ path: 'a', types: ['string'], count: 80 }], { json_events: 80, raw_events: 120 })]);
+    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('mix1')} rows={stRows('mix1')} />);
+    await expandFirst();
+    expect(text()).toContain('120 of 200 sampled events are raw text, not JSON.');
+    expect(text()).toContain('80 / 80 · 100 %');
+});
+
+test('old agents only', async () => {
+    fetchFieldSamples.mockResolvedValueOnce([{ agent: 'a1', indexes: ['main'], indexed_fields: [], events_sampled: 200, sampled_at: 1 }]);
+    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('old1')} rows={stRows('old1')} />);
+    await expandFirst();
+    expect(text()).toContain('too old to sample fields (needs 3.0.0)');
+});
+
+test('nothing sampled yet', async () => {
+    fetchFieldSamples.mockResolvedValueOnce([]);
+    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('none1')} rows={stRows('none1')} />);
+    await expandFirst();
+    expect(text()).toContain('No forwarder has sampled this sourcetype yet.');
+});
+
+test('more than 50 fields', async () => {
+    const paths = Array.from({ length: 60 }, (_, i) => ({ path: `f${String(i).padStart(2, '0')}`, types: ['string'], count: 200 - i }));
+    fetchFieldSamples.mockResolvedValueOnce([schemaRow('a1', paths, { schema_truncated: true })]);
+    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('wide1')} rows={stRows('wide1')} />);
+    await expandFirst();
+    expect(text()).toContain('f49');
+    expect(text()).not.toContain('f50');
+    expect(text()).toContain('Only the first 500 fields are shown; the sample has more.');
+    const more = [...document.querySelectorAll('a, button')].find((b) => b.textContent === 'Show all 60 fields');
+    await act(async () => { more.click(); });
+    expect(text()).toContain('f59');
+});
+
+test('fetch error shows inline', async () => {
+    fetchFieldSamples.mockRejectedValueOnce(new Error('HTTP 500'));
+    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('err1')} rows={stRows('err1')} />);
+    await expandFirst();
+    expect(text()).toContain('HTTP 500');
 });
 
 test('JobPanel shows details and actions', async () => {
@@ -175,6 +268,21 @@ const fwd = [
     { guid: '5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8', hostname: 'splunk1', label: 'splunk1', status: 'stale', version: '1.2.1', sourcetypes: ['splunkd'], files: 7, bytes: 283505189, days: 1, earliest: 1795068000, latest: 1795093200, last_seen: null },
 ];
 
+test('ForwardersTable flags missing decompressor', async () => {
+    const { text } = await render(<ForwardersTable forwarders={[{ ...fwd[0], decompress_missing: ['zstd'] }]} />);
+    expect(text()).toContain('zstd missing');
+});
+
+test('AgentView shows missing decompressor', async () => {
+    fetchForwarderCatalog.mockResolvedValueOnce([]);
+    const forwarder = { ...fwd[0], agents: [fwd[0].guid], decompress_missing: ['zstd', 'lz4'] };
+    const { text } = await render(
+        <AgentView forwarder={forwarder} jobs={[]} onClose={() => {}} onSubmitted={() => {}} onOpenJob={() => {}} />
+    );
+    expect(text()).toContain('zstd is not installed on this forwarder; its .zst files cannot be sampled or promoted. Install zstd or set zstd_command.');
+    expect(text()).toContain('lz4 is not installed on this forwarder; its .lz4 files cannot be sampled or promoted. Install lz4 or set lz4_command.');
+});
+
 test('ForwardersTable renders forwarders', async () => {
     const { text } = await render(<ForwardersTable forwarders={fwd} />);
     expect(text()).toContain('splunk1');
@@ -206,14 +314,6 @@ const catalogRows = [
     { sourcetype: 'splunkd', day: '2026-11-19', files: 24, bytes: 1e9, earliest: 1795046400, latest: 1795129200, forwarders: 2 },
     { sourcetype: 'splunkd', day: '2026-11-20', files: 12, bytes: 5e8, earliest: 1795132800, latest: 1795176000, forwarders: 2 },
 ];
-
-test('PartitionsTable: clicking a day opens the planner for it', async () => {
-    const onPick = jest.fn();
-    await render(<PartitionsTable rows={catalogRows} onPick={onPick} />);
-    const link = [...document.querySelectorAll('a, button')].find((el) => el.textContent === '2026-11-20');
-    await act(async () => link.click());
-    expect(onPick).toHaveBeenCalledWith('splunkd', '2026-11-20');
-});
 
 test('PromotionPlanner shows data, earlier promotions and the preselected day', async () => {
     const { text } = await render(

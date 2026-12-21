@@ -4,21 +4,35 @@ Each release lists the version of the Search Head app and of the agent add-on. D
 
 ## Unreleased
 
-`TA-promotion_agent` 3.0.0 · `promotion_control` 3.2.0 (unchanged) · `data_promotion_soar` 1.0.0 (unchanged)
+`promotion_control` 3.4.0 · `TA-promotion_agent` 3.1.0 · `data_promotion_soar` 1.1.0
 
 ### Changes
+- **Promoted events name their forwarder.** Each promoted event carries the indexed field `edge_forwarder`, the GUID of the forwarder that wrote the archive file, next to `promote_job`. Search for what a forwarder's archive has already delivered with `| tstats count WHERE edge_forwarder=<GUID> BY _time span=1h`. Events promoted before this version have no `edge_forwarder`.
+- **Promote exact slices.** A job can carry a selection: a list of forwarder, index and time range. The add-on promotes only events inside one of them, so a playbook can fill the gaps in what is already promoted with one job. A job's panel shows its selection, and **Promote again** sends it again. Forwarders need TA-promotion_agent 3.1.0: the API refuses a selection for older ones.
+- **SOAR: promote exact slices.** The **promote data** action takes `select`, a JSON list of forwarder, index and time range slices. See the [SOAR app release notes](soar_app/release_notes/unreleased.md).
+
+### Install / upgrade
+- Upgrade the forwarders to TA-promotion_agent 3.1.0 before you promote selections to them, and the Search Head to `promotion_control` 3.4.0.
+
+## 3.3.0 (2026-12-21)
+
+`promotion_control` 3.3.0 · `TA-promotion_agent` 3.0.0 · `data_promotion_soar` 1.0.0 (unchanged)
+
+### Changes
+- **See what a sourcetype contains before you promote it.** Expand a sourcetype under **Available data** to see the fields of its JSON events, from a sample of the newest files: each field's path, its type, and how many sampled events had it. Sampled from the lines the add-on already reads for index suggestions, so it costs no extra reads. Field values are never sent. New settings `schema_max_depth`, `schema_max_keys`, `schema_max_paths` and `schema_max_path_length`.
+- **One row per sourcetype.** **Available data** shows each sourcetype once, with its time span, days with data, forwarders, files and size, instead of one row per day. Click a sourcetype to pick the range on the timeline.
 - **S3 archives are read through a mount.** The add-on no longer has its own S3 backend and no longer needs the AWS CLI. Mount the bucket read-only, for example with Mountpoint for Amazon S3, and point `fs_root` at it. See [Edge archives in S3](docs/admin-guide.md#edge-archives-in-s3), which also explains how to keep several forwarders from promoting the same files. The settings `s3_uri`, `aws_cli` and `sample_bytes` are gone. `backend = s3` now stops the add-on with an error that says what to change.
 - **Mount check.** New setting `fs_mount`. While that mount point isn't mounted, the add-on publishes no catalog and fails job tasks with `edge archive not mounted`, instead of treating the empty directory as an empty archive.
-- **Promoted events name their forwarder.** Each promoted event carries the indexed field `edge_forwarder`, the GUID of the forwarder that wrote the archive file, next to `promote_job`. Search for what a forwarder's archive has already delivered with `| tstats count WHERE edge_forwarder=<GUID> BY _time span=1h`. Events promoted before this version have no `edge_forwarder`.
-- **Promote exact slices.** A job can carry a selection: a list of forwarder, index and time range. The add-on promotes only events inside one of them, so a playbook can fill the gaps in what is already promoted with one job.
 - **Fewer requests to list an archive.** The add-on lists each directory once and stats only data files. It finds padded and unpadded month and day directories in the parent's listing instead of trying each name, which matters on a mounted bucket, where each lookup can be a request.
 
 ### Fixes
+- **zstd, lz4 and `.gzip` archives were ignored.** Splunk compresses Ingest Actions files with zstd by default, and the add-on read only uncompressed and `.gz` files. A zstd or lz4 archive looked empty: no catalog, no sample, and jobs ended with "no files". The add-on now reads `.ndjson`, `.gz`, `.gzip`, `.zst`, `.zstd` and `.lz4`, using the forwarder's `zstd` and `lz4` commands for the last three (settings `zstd_command`, `lz4_command`). Where a command is missing, the page says so for that forwarder, and a job that needs those files fails before reading anything. See [Compressed archives](docs/admin-guide.md#compressed-archives).
 - **An archive that can't be read is an error.** A missing `fs_root`, or an archive directory the add-on can't read, used to look like an empty archive. The next full scan removed the forwarder's catalog, and jobs ended with "no files in this time range". Now the catalog is kept and the task fails with the reason.
 
 ### Install / upgrade
 - Forwarders with `backend = s3`: mount the bucket, then set `fs_root` and `fs_mount` and remove `backend`, `s3_uri` and `aws_cli` in `local/promotion_agent.conf`. Until then the new add-on logs an error and does nothing. The first run after the change lists the whole archive.
-- Nothing changes on the Search Head.
+- Forwarders whose Ingest Actions destinations use zstd or lz4: install `zstd` or `lz4`. The first run after the upgrade lists the whole archive once and samples every sourcetype again.
+- Search Head: install `promotion_control` 3.3.0. It reads field samples from older add-ons and says when a forwarder's add-on is too old to sample fields.
 
 ## 3.2.0 (2026-11-26)
 

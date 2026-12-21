@@ -1,8 +1,10 @@
 """Tests for the promotion agent. Run: python3 -m unittest discover -s tests -v"""
+import contextlib
 import copy
 import datetime
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -74,6 +76,23 @@ def event(t, index="_internal", st="splunkd", fields=True):
     return ev
 
 
+def compress(body, fmt):
+    """Compress like Ingest Actions would, with the gzip module or the local zstd / lz4 CLI."""
+    import gzip
+    import subprocess
+    if fmt is None:
+        return body
+    if fmt in ("gz", "gzip"):
+        return gzip.compress(body)
+    tool = "zstd" if fmt in ("zst", "zstd") else "lz4"
+    return subprocess.run([tool, "-c", "-q"], input=body, stdout=subprocess.PIPE, check=True).stdout
+
+
+HAVE_ZSTD = bool(shutil.which("zstd"))
+HAVE_LZ4 = bool(shutil.which("lz4"))
+ALL_FORMATS = [None, "gz", "gzip"] + (["zst", "zstd"] if HAVE_ZSTD else []) + (["lz4"] if HAVE_LZ4 else [])
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -93,17 +112,17 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write_hour(self, start, events, st="splunkd", gz=False, guid=GUID):
+    def write_hour(self, start, events, st="splunkd", gz=False, guid=GUID, fmt=None, body=None):
         d = datetime.datetime.fromtimestamp(start, datetime.timezone.utc)
         p = os.path.join(self.dumps, "year=%d" % d.year, "month=%02d" % d.month,
                          "day=%02d" % d.day, "sourcetype=%s" % st)
         os.makedirs(p, exist_ok=True)
         name = "events_%d_%d_0_000000_%s.ndjson" % (start + HOUR, start, guid)
-        body = "".join(json.dumps(e) + "\n" for e in events).encode()
-        if gz:
-            import gzip
-            name += ".gz"
-            body = gzip.compress(body)
+        if body is None:
+            body = "".join(json.dumps(e) + "\n" for e in events).encode()
+            body = compress(body, fmt or ("gz" if gz else None))
+        if fmt or gz:
+            name += "." + (fmt or "gz")
         with open(os.path.join(p, name), "wb") as f:
             f.write(body)
         return name
@@ -177,6 +196,205 @@ class TestStaging(unittest.TestCase):
         base = "events_1795071600_1795068000_0_000000_%s" % GUID
         for src in (base + ".ndjson", base + ".ndjson.gz"):
             self.assertEqual(ra.staged_name(src), base + ".stash_hec")
+
+
+class CompressionTest(Base):
+    ENDINGS = [".ndjson", ".ndjson.gz", ".ndjson.gzip", ".ndjson.zst", ".ndjson.zstd", ".ndjson.lz4"]
+
+    def test_file_re_accepts_all_endings(self):
+        base = "events_1795071600_1795068000_0_000000_%s" % GUID
+        for end in self.ENDINGS:
+            self.assertTrue(ra.FILE_RE.match(base + end), end)
+            self.assertEqual(ra.parse_writer_guid(base + end), GUID, end)
+        self.assertIsNone(ra.FILE_RE.match(base + ".ndjson.bz2"))
+
+    def test_staged_name_strips_every_ending(self):
+        base = "events_1795071600_1795068000_0_000000_%s" % GUID
+        for end in self.ENDINGS:
+            self.assertEqual(ra.staged_name(base + end), base + ".stash_hec", end)
+
+    def test_compression_of(self):
+        self.assertEqual([ra.compression_of("x" + e) for e in self.ENDINGS],
+                         [None, "gzip", "gzip", "zstd", "zstd", "lz4"])
+
+    def test_promote_each_format(self):
+        for i, fmt in enumerate(ALL_FORMATS):
+            with self.subTest(fmt=fmt):
+                start = H06 + i * 24 * HOUR
+                self.write_hour(start, [event(start + s) for s in range(3)], fmt=fmt)
+                key = "job%d" % i
+                self.submit(start, start + HOUR, key=key)
+                self.agent_run()
+                t = self.task(key)
+                self.assertEqual((t["status"], t["events_staged"]), ("done", 3), t.get("message"))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_corrupt_zst_fails_task(self):
+        self.write_hour(H06, [], fmt="zst", body=b"not zstd")
+        self.submit(H06, H06 + HOUR)
+        self.agent_run()
+        t = self.task()
+        self.assertEqual(t["status"], "failed")
+        self.assertTrue(t["message"].startswith("zstd:"), t["message"])
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_open_stops_early_without_zombie(self):
+        import subprocess
+        from unittest import mock
+        name = self.write_hour(H06, [event(H06 + i % 3000) for i in range(10000)], fmt="zst")
+        path = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd", name)
+        procs = []
+        real = subprocess.Popen
+
+        def record(*a, **k):
+            procs.append(real(*a, **k))
+            return procs[-1]
+        with mock.patch.object(ra.subprocess, "Popen", side_effect=record):
+            with self.backend.open(path) as f:
+                lines = [next(iter(f)) for _ in range(5)]
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(len(procs), 1)
+        self.assertIsNotNone(procs[0].returncode)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_cut_off_zst_stages_nothing(self):
+        body = compress("".join(json.dumps(event(H06 + i % 3000)) + "\n" for i in range(20000)).encode(), "zst")
+        self.write_hour(H06, [], fmt="zst", body=body[:len(body) // 2])
+        self.submit(H06, H06 + HOUR)
+        self.agent_run()
+        t = self.task()
+        self.assertEqual(t["status"], "failed")
+        self.assertTrue(t["message"].startswith("zstd:"), t["message"])
+        d = os.path.join(self.cfg.get("agent", "staging_dir"), "job1")
+        self.assertEqual(os.listdir(d) if os.path.isdir(d) else [], [])
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_decompressor_does_not_inherit_splunk_libraries(self):
+        import subprocess
+        from unittest import mock
+        name = self.write_hour(H06, [event(H06)], fmt="zst")
+        path = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd", name)
+        seen = []
+        real = subprocess.Popen
+
+        def record(*a, **k):
+            seen.append(k.get("env"))
+            return real(*a, **k)
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/opt/splunk/lib", "PATH": os.environ["PATH"]}), \
+                mock.patch.object(ra.subprocess, "Popen", side_effect=record):
+            with self.backend.open(path) as f:
+                self.assertEqual(len(list(f)), 1)
+        self.assertIsNotNone(seen[0])
+        self.assertNotIn("LD_LIBRARY_PATH", seen[0])
+        self.assertEqual(seen[0]["PATH"], os.environ["PATH"])
+
+    def test_missing_tool_raises(self):
+        name = self.write_hour(H06, [], fmt="zst", body=b"x")
+        path = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd", name)
+        backend = ra.FilesystemBackend(self.dumps, tools={"zstd": None, "lz4": None})
+        with self.assertRaises(ra.MissingTool) as cm:
+            with backend.open(path):
+                pass
+        self.assertEqual(str(cm.exception), ra.missing_tool_message("zstd"))
+        self.assertEqual(ra.missing_tool_message("zstd"),
+                         "zstd is not installed on this forwarder; its .zst files cannot be sampled or "
+                         "promoted. Install zstd or set zstd_command.")
+
+    def test_resolve_tools_from_settings(self):
+        self.cfg.cp.read_dict({"agent": {"zstd_command": "/nonexistent/zstd", "lz4_command": "sh"}})
+        tools = ra.resolve_tools(self.cfg)
+        self.assertIsNone(tools["zstd"])
+        self.assertTrue(os.path.isabs(tools["lz4"]))
+
+
+class MissingToolTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.backend = ra.FilesystemBackend(self.dumps, tools={"zstd": None, "lz4": "/x/lz4"})
+
+    def run_once(self, now=1000):
+        return ra.run_once(self.cfg, self.kv, self.backend, AGENT, {}, self.sink, now=now)
+
+    def test_heartbeat_reports_missing_zstd(self):
+        self.write_hour(H06, [], fmt="zst", body=b"x")
+        self.write_hour(H06 + HOUR, [event(H06 + HOUR + 1)])
+        self.run_once()
+        self.assertEqual(self.kv.get(ra.AGENTS, GUID)["decompress_missing"], ["zstd"])
+
+    def test_no_missing_when_format_absent(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        self.run_once()
+        self.assertEqual(self.kv.get(ra.AGENTS, GUID)["decompress_missing"], [])
+
+    def test_missing_counts_cached_days(self):
+        self.write_hour(H06, [], fmt="zst", body=b"x")  # 2026-11-19
+        cache = ra.publish_catalog(self.kv, self.backend, AGENT, 0, None, 2, 86400, now=H06 + 10)[3]
+        later = H06 + 10 * 86400  # that day is now only in the cache
+        totals = ra.publish_catalog(self.kv, self.backend, AGENT, 0, cache, 2, 10 ** 9, now=later)[1]
+        self.assertEqual(totals["decompress_missing"], ["zstd"])
+
+    def test_task_fails_before_reading_with_missing_tool(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        self.write_hour(H06 + HOUR, [], fmt="zst", body=b"x")
+        self.submit(H06, H06 + 2 * HOUR)
+        self.agent_run()
+        t = self.task()
+        self.assertEqual(t["status"], "failed")
+        self.assertEqual(t["message"], ra.missing_tool_message("zstd"))
+        self.assertEqual(t.get("files_done", 0), 0)
+        d = os.path.join(self.cfg.get("agent", "staging_dir"), "job1")
+        self.assertEqual(os.listdir(d) if os.path.isdir(d) else [], [])
+
+    def test_sampling_skips_missing_tool_files(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        self.write_hour(H06 + HOUR, [], fmt="zst", body=b"x")
+        self.write_hour(H06 + 2 * HOUR, [], fmt="zst", body=b"x")
+        newest = ra.build_catalog(self.backend, AGENT, newest_per_sourcetype=3)[3]
+        with self.assertLogs(ra.log, "WARNING") as logs:
+            ra.publish_fields(self.kv, self.cfg, self.backend, AGENT, newest, {}, 100)
+        self.assertEqual(self.kv.get(ra.FIELDS, "%s|splunkd" % GUID)["files_sampled"], 1)
+        skipped = [l for l in logs.output if "action=sample_skipped" in l]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("tool=zstd", skipped[0])
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_sample_truncated_zst_no_zombie(self):
+        import subprocess
+        from unittest import mock
+        body = compress("".join(json.dumps(event(H06 + i % 3000)) + "\n" for i in range(10000)).encode(), "zst")
+        self.write_hour(H06, [], fmt="zst", body=body[:len(body) // 2])
+        backend = ra.FilesystemBackend(self.dumps)
+        newest = ra.build_catalog(backend, AGENT, newest_per_sourcetype=1)[3]
+        procs = []
+        real = subprocess.Popen
+
+        def record(*a, **k):
+            procs.append(real(*a, **k))
+            return procs[-1]
+        with mock.patch.object(ra.subprocess, "Popen", side_effect=record):
+            summary = ra.sample_sourcetype(backend, newest["splunkd"], 200, 10)
+        self.assertEqual(summary["events_sampled"], 200)
+        self.assertIsNotNone(procs[0].returncode)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_sample_cut_off_zst_shorter_than_limit(self):
+        body = compress("".join(json.dumps(event(H06 + i % 3000)) + "\n" for i in range(20000)).encode(), "zst")
+        self.write_hour(H06, [], fmt="zst", body=body[:len(body) // 2])
+        backend = ra.FilesystemBackend(self.dumps)
+        newest = ra.build_catalog(backend, AGENT, newest_per_sourcetype=1)[3]
+        with self.assertNoLogs(ra.log, "WARNING") if hasattr(self, "assertNoLogs") else contextlib.nullcontext():
+            summary = ra.sample_sourcetype(backend, newest["splunkd"], 100000, 10)
+        self.assertGreater(summary["events_sampled"], 0)
+        self.assertEqual(summary["files_sampled"], 1)
+
+    def test_old_catalog_cache_relists(self):
+        self.write_hour(H06, [], fmt="zst", body=b"x")
+        cache = ra.publish_catalog(self.kv, self.backend, AGENT, 0, None, 2, 86400, now=H06 + 10)[3]
+        cache["version"] = 1
+        with self.assertLogs(ra.log, "INFO") as logs:
+            totals = ra.publish_catalog(self.kv, self.backend, AGENT, 0, cache, 2, 10 ** 9, now=H06 + 20)[1]
+        self.assertTrue(any("scan=full" in l for l in logs.output))
+        self.assertEqual(totals["decompress_missing"], ["zstd"])
 
 
 class TestRunJob(Base):
@@ -401,6 +619,25 @@ class TestSelect(Base):
         out = self.staged_events()
         self.assertEqual([(e["time"], e["fields"]["edge_forwarder"]) for e in out], [(H06 + 7, GUID2)])
         self.assertEqual(self.task()["files_total"], 1)
+
+    def test_select_ignores_missing_tool_for_unselected_writer(self):
+        self.backend = ra.FilesystemBackend(self.dumps, tools={"zstd": None, "lz4": None})
+        self.write_hour(H06, [], guid=GUID, fmt="zst", body=b"x")
+        self.write_hour(H06, [event(H06 + 7)], guid=GUID2)
+        self.submit_select([self.sel(H06, H06 + HOUR, guid=GUID2)])
+        job = self.kv.get(ra.JOBS, "job1")
+        del job["forwarders"]  # a job written by hand: only select names the forwarders
+        self.kv.put(ra.JOBS, "job1", job)
+        self.agent_run(served={GUID: ["splunkd"], GUID2: ["splunkd"]})
+        t = self.task()
+        self.assertEqual((t["status"], t["events_staged"]), ("done", 1), t.get("message"))
+
+    def test_select_fails_early_when_selected_writer_needs_missing_tool(self):
+        self.backend = ra.FilesystemBackend(self.dumps, tools={"zstd": None, "lz4": None})
+        self.write_hour(H06, [], guid=GUID, fmt="zst", body=b"x")
+        self.submit_select([self.sel(H06, H06 + HOUR, guid=GUID)])
+        self.agent_run()
+        self.assertEqual(self.task()["message"], ra.missing_tool_message("zstd"))
 
     def test_select_boundaries(self):
         self.write_hour(H06, [event(H06 + t) for t in (100, 200, 300, 400)])
@@ -741,6 +978,98 @@ class TestIncrementalCatalog(Base):
         self.assertEqual(self.backend.walks, [None, ["2026-11-19", "2026-11-20"]])
 
 
+def jev(doc, raw=False, **kw):
+    """One HEC line whose event is doc: as a JSON string (Ingest Actions), or as is when raw."""
+    ev = {"time": H06, "host": "h1", "event": doc if raw else json.dumps(doc)}
+    ev.update(kw)
+    return json.dumps(ev)
+
+
+class SchemaTest(unittest.TestCase):
+    def sample(self, lines, **limits):
+        s = ra.FieldSample(limits or None)
+        for line in lines:
+            s.add_line(line)
+        return s.summary(100)
+
+    def paths(self, summary):
+        return {r["path"]: r for r in summary["schema"]}
+
+    def test_schema_paths_and_types(self):
+        doc = {"user": {"name": "a", "id": 1}, "tags": ["x"], "ok": True, "v": 1.5, "n": None}
+        out = self.sample([jev(doc), jev(doc), jev({"user": {"name": 3}})])
+        p = self.paths(out)
+        self.assertEqual(p["user.name"]["types"], ["integer", "string"])
+        self.assertEqual(p["user.name"]["count"], 3)
+        self.assertEqual(p["user"]["types"], ["object"])
+        self.assertEqual(p["user.id"]["count"], 2)
+        self.assertEqual(p["tags[]"]["types"], ["string"])
+        self.assertEqual(p["tags"]["types"], ["array"])
+        self.assertEqual(p["ok"]["types"], ["boolean"])
+        self.assertEqual(p["v"]["types"], ["number"])
+        self.assertEqual(p["n"]["types"], ["null"])
+        self.assertEqual((out["json_events"], out["raw_events"], out["schema_truncated"]), (3, 0, False))
+        self.assertEqual(out["schema"][0]["count"], 3)  # most common first
+        self.assertFalse(p["user.name"]["truncated"])
+
+    def test_presence_counted_once_per_event(self):
+        p = self.paths(self.sample([jev({"items": [{"id": 1}, {"id": 2}]})]))
+        self.assertEqual(p["items[].id"]["count"], 1)
+
+    def test_raw_text_events(self):
+        out = self.sample([jev("plain text", raw=True), jev("{not json", raw=True)])
+        self.assertEqual((out["raw_events"], out["json_events"], out["schema"]), (2, 0, []))
+
+    def test_object_event_used_directly(self):
+        self.assertIn("a", self.paths(self.sample([jev({"a": 1}, raw=True)])))
+
+    def test_schema_top_level_shapes(self):
+        out = self.sample([jev("  [1,2]", raw=True), jev("42", raw=True)])
+        self.assertEqual(self.paths(out)["[]"]["types"], ["integer"])
+        self.assertEqual((out["json_events"], out["raw_events"]), (1, 1))
+
+    def test_depth_limit(self):
+        doc = 1
+        for k in "abcdefghi":  # 9 levels
+            doc = {k: doc}
+        p = self.paths(self.sample([jev(doc)], max_depth=8))
+        self.assertIn("i.h.g.f.e.d.c.b", p)
+        self.assertTrue(p["i.h.g.f.e.d.c.b"]["truncated"])
+        self.assertEqual(p["i.h.g.f.e.d.c.b"]["types"], ["object"])
+        self.assertNotIn("i.h.g.f.e.d.c.b.a", p)
+
+    def test_wide_object_not_walked(self):
+        p = self.paths(self.sample([jev({"by_ip": {"10.0.0.%d" % i: 1 for i in range(51)}})]))
+        self.assertEqual((p["by_ip"]["types"], p["by_ip"]["truncated"]), (["object"], True))
+        self.assertEqual(len(p), 1)
+
+    def test_path_count_and_length_limits(self):
+        lines = [jev({"k%03d" % i: 1 for i in range(j * 50, j * 50 + 50)}) for j in range(11)]
+        out = self.sample(lines)
+        self.assertEqual((len(out["schema"]), out["schema_truncated"]), (500, True))
+        p = self.paths(self.sample([jev({"x" * 201: 1, "ok": 1})]))
+        self.assertEqual(list(p), ["ok"])
+
+    def test_wide_top_level_object_not_walked(self):
+        out = self.sample([jev({"user%d@corp.example" % i: 1 for i in range(80)})])
+        self.assertEqual(out["schema"], [{"path": "{}", "types": ["object"], "count": 1, "truncated": True}])
+        self.assertNotIn("corp.example", json.dumps(out))
+
+    def test_promoted_events_skipped(self):
+        out = self.sample([jev({"a": 1}, fields={ra.JOB_FIELD: "j"})])
+        self.assertEqual((out["schema"], out["json_events"]), ([], 0))
+
+    def test_no_values_published(self):
+        out = self.sample([jev({"password": "secret-value", "n": [12345]})])
+        self.assertNotIn("secret-value", json.dumps(out))
+        self.assertNotIn("12345", json.dumps(out))
+
+    def test_schema_limits_from_settings(self):
+        cfg = ra.Config(app_dir="/nonexistent", overrides={"agent": {"schema_max_keys": "7"}})
+        self.assertEqual(ra.schema_limits(cfg),
+                         {"max_depth": 8, "max_keys": 7, "max_paths": 500, "max_path_length": 200})
+
+
 class TestFieldSampling(Base):
     def publish(self, cache=None, now=100):
         newest = ra.build_catalog(self.backend, AGENT, newest_per_sourcetype=2)[3]
@@ -800,6 +1129,29 @@ class TestFieldSampling(Base):
         self.write_hour(H06 + HOUR, [event(H06 + HOUR + 1, index="new")])
         self.publish(cache2, now=300)
         self.assertEqual(self.kv.get(ra.FIELDS, "%s|splunkd" % GUID)["indexes"], ["_internal", "new"])
+
+    def test_fields_row_has_schema_string(self):
+        self.write_hour(H06, [dict(event(H06 + i), event=json.dumps({"user": {"name": "x"}})) for i in range(3)])
+        self.publish()
+        row = self.kv.get(ra.FIELDS, "%s|splunkd" % GUID)
+        self.assertIsInstance(row["schema"], str)
+        schema = json.loads(row["schema"])
+        self.assertEqual([r["path"] for r in schema], ["user", "user.name"])
+        self.assertEqual((row["json_events"], row["raw_events"], row["schema_truncated"]), (3, 0, False))
+
+    def test_old_field_cache_resampled(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        cache = self.publish(now=100)
+        del cache["splunkd"]["summary"]["schema"]  # written by an agent before 3.0.0
+        self.publish(cache, now=200)
+        self.assertIn("schema", self.kv.get(ra.FIELDS, "%s|splunkd" % GUID))
+
+    def test_schema_limits_apply_when_publishing(self):
+        self.cfg.cp.read_dict({"agent": {"schema_max_paths": "1"}})
+        self.write_hour(H06, [dict(event(H06), event=json.dumps({"a": 1, "b": 2}))])
+        self.publish()
+        row = self.kv.get(ra.FIELDS, "%s|splunkd" % GUID)
+        self.assertEqual((len(json.loads(row["schema"])), row["schema_truncated"]), (1, True))
 
     def test_removes_only_own_stale_rows(self):
         self.kv.put(ra.FIELDS, "%s|gone" % GUID, {"agent": GUID, "updated_at": 1})
