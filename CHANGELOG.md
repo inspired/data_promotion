@@ -2,14 +2,14 @@
 
 Each release lists the version of the Search Head app and of the agent add-on. Download them from [Releases](../../releases).
 
-## Unreleased
+## 3.4.0 (2026-12-21)
 
 `promotion_control` 3.4.0 · `TA-promotion_agent` 3.1.0 · `data_promotion_soar` 1.1.0
 
 ### Changes
 - **Promoted events name their forwarder.** Each promoted event carries the indexed field `edge_forwarder`, the GUID of the forwarder that wrote the archive file, next to `promote_job`. Search for what a forwarder's archive has already delivered with `| tstats count WHERE edge_forwarder=<GUID> BY _time span=1h`.
 - **Promote exact slices.** A job can carry a selection: a list of forwarder, index and time range. The add-on promotes only events inside one of them, so a playbook can fill the gaps in what is already promoted with one job. A job's panel shows its selection, and **Promote again** sends it again.
-- **SOAR: promote exact slices.** The **promote data** action takes `select`, a JSON list of forwarder, index and time range slices. See the [SOAR app release notes](soar_app/release_notes/unreleased.md).
+- **SOAR: promote exact slices.** The **promote data** action takes `select`, a JSON list of forwarder, index and time range slices. See the [SOAR app release notes](soar_app/release_notes/1.1.0.md).
 
 ## 3.3.0 (2026-12-21)
 
