@@ -169,6 +169,15 @@ class TestData(ApiBase):
         _, out = self.call("GET", "forwarders", {"sourcetype": "access_combined"})
         self.assertEqual([f["guid"] for f in out["items"]], [GUID])
 
+    def test_forwarders_report_missing_decompressors(self):
+        rec = self.d.kv_get(api.AGENTS, GUID)
+        rec["decompress_missing"] = ["lz4"]
+        self.kv_put(api.AGENTS, rec)
+        _, out = self.call("GET", "forwarders")
+        by = {f["guid"]: f for f in out["items"]}
+        self.assertEqual(by[GUID]["decompress_missing"], ["lz4"])
+        self.assertEqual(by[GUID2]["decompress_missing"], [])
+
     def test_catalog_summary(self):
         self.d.on_search = lambda spl, e, l, u: [{"sourcetype": "splunkd", "day": "2026-11-19", "bytes": "9"}]
         _, out = self.call("GET", "catalog")

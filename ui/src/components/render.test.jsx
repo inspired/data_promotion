@@ -139,6 +139,21 @@ const fwd = [
     { guid: '5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8', hostname: 'splunk1', label: 'splunk1', status: 'stale', version: '1.2.1', sourcetypes: ['splunkd'], files: 7, bytes: 283505189, days: 1, earliest: 1795068000, latest: 1795093200, last_seen: null },
 ];
 
+test('ForwardersTable flags missing decompressor', async () => {
+    const { text } = await render(<ForwardersTable forwarders={[{ ...fwd[0], decompress_missing: ['zstd'] }]} />);
+    expect(text()).toContain('zstd missing');
+});
+
+test('AgentView shows missing decompressor', async () => {
+    fetchForwarderCatalog.mockResolvedValueOnce([]);
+    const forwarder = { ...fwd[0], agents: [fwd[0].guid], decompress_missing: ['zstd', 'lz4'] };
+    const { text } = await render(
+        <AgentView forwarder={forwarder} jobs={[]} onClose={() => {}} onSubmitted={() => {}} onOpenJob={() => {}} />
+    );
+    expect(text()).toContain('zstd is not installed on this forwarder; its .zst files cannot be sampled or promoted. Install zstd or set zstd_command.');
+    expect(text()).toContain('lz4 is not installed on this forwarder; its .lz4 files cannot be sampled or promoted. Install lz4 or set lz4_command.');
+});
+
 test('ForwardersTable renders forwarders', async () => {
     const { text } = await render(<ForwardersTable forwarders={fwd} />);
     expect(text()).toContain('splunk1');

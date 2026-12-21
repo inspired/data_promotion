@@ -251,7 +251,8 @@ def build_forwarders(sources, agents, names, now):
             status = "stale"
         limit = _int(a.get("max_bytes_per_job")) if a else None
         r.update(hostname=hostname, label=hostname or g, status=status, last_seen=last_seen,
-                 version=(a and a.get("agent_version")) or None, max_bytes_per_job=limit)
+                 version=(a and a.get("agent_version")) or None, max_bytes_per_job=limit,
+                 decompress_missing=[str(k) for k in _list((a or {}).get("decompress_missing"))])
         out.append(r)
     out.sort(key=lambda x: x["label"].lower())
     return out

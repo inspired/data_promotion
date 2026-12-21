@@ -138,7 +138,14 @@ const forwarderColumns = (onOpen) => [
     {
         key: 'status',
         label: 'Status',
-        render: (r) => <AgentStatus status={r.status} />,
+        render: (r) => (
+            <>
+                <AgentStatus status={r.status} />
+                {(r.decompress_missing || []).length > 0 && (
+                    <Typography as="span" color="muted">{` · ${r.decompress_missing.join(', ')} missing`}</Typography>
+                )}
+            </>
+        ),
     },
     { key: 'guid', label: 'Server GUID', render: (r) => mono(r.guid) },
     {

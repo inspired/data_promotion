@@ -374,3 +374,10 @@ export function indexOptions(indexes, typed, limit = 100) {
     }
     return (indexes || []).filter((i) => match(i.name)).slice(0, limit);
 }
+
+const TOOL_EXT = { zstd: '.zst', lz4: '.lz4' };
+
+/** The agent's message for a decompression command missing on a forwarder. */
+export function missingToolMessage(kind) {
+    return `${kind} is not installed on this forwarder; its ${TOOL_EXT[kind] || `.${kind}`} files cannot be sampled or promoted. Install ${kind} or set ${kind}_command.`;
+}

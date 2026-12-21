@@ -22,6 +22,7 @@ export const fetchForwarders = async () => Array.from({ length: N }, (_, i) => (
     days: 3, files: 72, bytes: 1.4e9 + i * 1e6, earliest: 1795046400, latest: 1795305600,
     status: i % 300 === 5 ? 'stale' : 'reporting', last_seen: i % 300 === 5 ? now - 7200 : now - (i % 5) * 60,
     version: '2.2.0', max_bytes_per_job: i % 50 === 0 ? 107374182400 : 53687091200,
+    decompress_missing: i % 300 === 7 ? ['zstd'] : [],
 })).sort((x, y) => x.label.localeCompare(y.label));
 export const fetchFieldSamples = async (st) => Array.from({ length: 40 }, (_, i) => ({
     agent: G(i), events_sampled: 600, sampled_at: now - 300,
