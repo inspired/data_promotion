@@ -30,7 +30,7 @@ Request bodies are JSON (`Content-Type: application/json`); form-encoded bodies 
 |---|---|---|
 | `GET` | `catalog` | What the edge archives hold, per sourcetype and UTC day. `?sourcetype=` for one; `?forwarder=<GUID>` for one forwarder's rows; `?by=forwarder` for one row per forwarder and sourcetype. |
 | `GET` | `forwarders` | Every forwarder: what it holds, status, add-on version and size limit. `?sourcetype=` for those that hold it. |
-| `GET` | `fields?sourcetype=<st>` | Indexes and indexed fields seen in sampled events, one row per forwarder. |
+| `GET` | `fields?sourcetype=<st>` | Indexes, indexed fields and the schema of JSON events seen in sampled events, one row per forwarder. |
 | `GET` | `estimate` | Size of a promotion before you create it. |
 | `GET` | `jobs` | Jobs, newest first. `?limit=` (default 200, at most 1000), `?status=`. |
 | `POST` | `jobs` | Create a job, or check one with `"dry_run": true`. |
@@ -124,11 +124,25 @@ A row of `GET forwarders`:
   "guid": "5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8", "hostname": "hf-osl-0001", "label": "hf-osl-0001",
   "status": "reporting", "last_seen": 1796083190, "version": "2.2.0", "max_bytes_per_job": 53687091200,
   "agents": ["5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8"], "sourcetypes": ["pan:traffic", "splunkd"],
-  "days": 30, "files": 1440, "bytes": 812000000000, "earliest": 1793491200, "latest": 1796083200
+  "days": 30, "files": 1440, "bytes": 812000000000, "earliest": 1793491200, "latest": 1796083200,
+  "decompress_missing": []
 }
 ```
 
-`status` is `reporting`, `stale` (no heartbeat for 15 minutes) or `unregistered`.
+`status` is `reporting`, `stale` (no heartbeat for 15 minutes) or `unregistered`. `decompress_missing` lists the formats (`zstd`, `lz4`) the forwarder's archive holds but can't decompress because the command is missing; such files can't be sampled or promoted (since 3.3.0).
+
+A row of `GET fields?sourcetype=<st>`:
+
+```json
+{
+  "agent": "5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8", "indexes": ["main"], "indexed_fields": ["node_guid"],
+  "events_sampled": 600, "files_sampled": 3, "sampled_at": 1796083190,
+  "json_events": 600, "raw_events": 0, "schema_truncated": false,
+  "schema": "[{\"path\":\"user.name\",\"types\":[\"string\"],\"count\":598,\"truncated\":false}]"
+}
+```
+
+`schema` is a JSON string: a list of field paths (`a.b`, `items[].id`), their JSON types, and how many of the `json_events` had each, most common first. `truncated` marks a path that wasn't walked further (too deep, or an object with too many keys). `schema_truncated` is true when the sample had more paths than the add-on keeps. Rows from add-ons before 3.0.0 have no schema (since 3.3.0).
 
 `GET catalog?by=forwarder` says which forwarders hold which sourcetypes: one row per forwarder and sourcetype, sorted by forwarder. Narrow it with `?sourcetype=` and `?forwarder=<GUIDs>`. Added in 3.1.0.
 

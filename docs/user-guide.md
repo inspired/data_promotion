@@ -60,7 +60,7 @@ Click a job on the **Jobs** tab to open its details:
 
 ## See what the edge archives hold
 
-- **Available data**: what the edge archives hold, one row per sourcetype and UTC day, with the number of forwarders, files, size, and the first and last hour.
+- **Available data**: what the edge archives hold, one row per sourcetype, with its time span, the number of days with data, forwarders, files and size. Click a sourcetype to pick a time range on the timeline and promote it. Expand a sourcetype to see what its events contain, from a sample of the newest files: each JSON field's path, its type, and how many sampled events had it (`412 / 500 · 82 %`), most common first, then the indexed fields. A field that is in only a few events, or only in some forwarders' data, shows a low share. Raw-text sourcetypes (such as `splunkd`) have no JSON fields to show. Field values are never sent to the Search Head, so the sample can't show them.
 - **Forwarders**: every forwarder with its status (**Reporting**, **Not reporting** after 15 minutes of silence, or **Not registered**), its sourcetypes, files, size and when it was last seen. Click a forwarder to see what its edge archive holds, pick a sourcetype to see it on the timeline, select a range and press **Promote from &lt;forwarder&gt;**.
 
 The catalog is refreshed every 15 minutes, so very recent data can take a little while to appear.

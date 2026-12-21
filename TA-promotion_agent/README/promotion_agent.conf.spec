@@ -35,6 +35,22 @@ sample_files = <integer>
   0 turns field sampling off.
 sample_lines = <integer>
 sample_max_values = <integer>
+schema_max_depth = <integer>
+* Deepest nesting of a JSON field path in the schema sample. Deeper values show as their
+  container's type, marked not expanded.
+schema_max_keys = <integer>
+* An object with more keys than this (often a map keyed by data, such as IPs) is shown
+  as "object" and not walked.
+schema_max_paths = <integer>
+* Most field paths per sourcetype in the schema sample.
+schema_max_path_length = <integer>
+* Longer field paths are left out of the schema sample.
+zstd_command = <string>
+* Command name on PATH, or an absolute path. Needed only when the archive holds .zst /
+  .zstd files. When missing, those files are listed but can't be sampled or promoted,
+  and the page says so.
+lz4_command = <string>
+* As zstd_command, for .lz4 files.
 tag_events = <boolean>
 heartbeat_interval = <integer>
 task_retention_days = <integer>
