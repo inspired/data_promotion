@@ -142,7 +142,7 @@ A row of `GET fields?sourcetype=<st>`:
 }
 ```
 
-`schema` is a JSON string: a list of field paths (`a.b`, `items[].id`), their JSON types, and how many of the `json_events` had each, most common first. `truncated` marks a path that wasn't walked further (too deep, or an object with too many keys). `schema_truncated` is true when the sample had more paths than the add-on keeps. Rows from add-ons before 3.0.0 have no schema (since 3.3.0).
+`schema` is a JSON string: a list of field paths (`a.b`, `items[].id`), their JSON types, and how many of the `json_events` had each, most common first. `truncated` marks a path that wasn't walked further (too deep, or an object with too many keys); the path `{}` stands for events whose top level is such an object. `schema_truncated` is true when the sample had more paths than the add-on keeps. Rows from add-ons before 3.0.0 have no schema (since 3.3.0).
 
 `GET catalog?by=forwarder` says which forwarders hold which sourcetypes: one row per forwarder and sourcetype, sorted by forwarder. Narrow it with `?sourcetype=` and `?forwarder=<GUIDs>`. Added in 3.1.0.
 

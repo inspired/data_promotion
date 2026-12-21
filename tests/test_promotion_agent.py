@@ -1,4 +1,5 @@
 """Tests for the promotion agent. Run: python3 -m unittest discover -s tests -v"""
+import contextlib
 import copy
 import datetime
 import json
@@ -255,6 +256,38 @@ class CompressionTest(Base):
         self.assertEqual(len(procs), 1)
         self.assertIsNotNone(procs[0].returncode)
 
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_cut_off_zst_stages_nothing(self):
+        body = compress("".join(json.dumps(event(H06 + i % 3000)) + "\n" for i in range(20000)).encode(), "zst")
+        self.write_hour(H06, [], fmt="zst", body=body[:len(body) // 2])
+        self.submit(H06, H06 + HOUR)
+        self.agent_run()
+        t = self.task()
+        self.assertEqual(t["status"], "failed")
+        self.assertTrue(t["message"].startswith("zstd:"), t["message"])
+        d = os.path.join(self.cfg.get("agent", "staging_dir"), "job1")
+        self.assertEqual(os.listdir(d) if os.path.isdir(d) else [], [])
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_decompressor_does_not_inherit_splunk_libraries(self):
+        import subprocess
+        from unittest import mock
+        name = self.write_hour(H06, [event(H06)], fmt="zst")
+        path = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd", name)
+        seen = []
+        real = subprocess.Popen
+
+        def record(*a, **k):
+            seen.append(k.get("env"))
+            return real(*a, **k)
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/opt/splunk/lib", "PATH": os.environ["PATH"]}), \
+                mock.patch.object(ra.subprocess, "Popen", side_effect=record):
+            with self.backend.open(path) as f:
+                self.assertEqual(len(list(f)), 1)
+        self.assertIsNotNone(seen[0])
+        self.assertNotIn("LD_LIBRARY_PATH", seen[0])
+        self.assertEqual(seen[0]["PATH"], os.environ["PATH"])
+
     def test_missing_tool_raises(self):
         name = self.write_hour(H06, [], fmt="zst", body=b"x")
         path = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd", name)
@@ -342,6 +375,17 @@ class MissingToolTest(Base):
             summary = ra.sample_sourcetype(backend, newest["splunkd"], 200, 10)
         self.assertEqual(summary["events_sampled"], 200)
         self.assertIsNotNone(procs[0].returncode)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_sample_cut_off_zst_shorter_than_limit(self):
+        body = compress("".join(json.dumps(event(H06 + i % 3000)) + "\n" for i in range(20000)).encode(), "zst")
+        self.write_hour(H06, [], fmt="zst", body=body[:len(body) // 2])
+        backend = ra.FilesystemBackend(self.dumps)
+        newest = ra.build_catalog(backend, AGENT, newest_per_sourcetype=1)[3]
+        with self.assertNoLogs(ra.log, "WARNING") if hasattr(self, "assertNoLogs") else contextlib.nullcontext():
+            summary = ra.sample_sourcetype(backend, newest["splunkd"], 100000, 10)
+        self.assertGreater(summary["events_sampled"], 0)
+        self.assertEqual(summary["files_sampled"], 1)
 
     def test_old_catalog_cache_relists(self):
         self.write_hour(H06, [], fmt="zst", body=b"x")
@@ -884,6 +928,11 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual((len(out["schema"]), out["schema_truncated"]), (500, True))
         p = self.paths(self.sample([jev({"x" * 201: 1, "ok": 1})]))
         self.assertEqual(list(p), ["ok"])
+
+    def test_wide_top_level_object_not_walked(self):
+        out = self.sample([jev({"user%d@corp.example" % i: 1 for i in range(80)})])
+        self.assertEqual(out["schema"], [{"path": "{}", "types": ["object"], "count": 1, "truncated": True}])
+        self.assertNotIn("corp.example", json.dumps(out))
 
     def test_promoted_events_skipped(self):
         out = self.sample([jev({"a": 1}, fields={ra.JOB_FIELD: "j"})])

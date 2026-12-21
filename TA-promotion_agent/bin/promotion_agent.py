@@ -397,44 +397,57 @@ def resolve_tools(cfg=None):
 
 
 class _ToolStream:
-    """A decompressing process's stdout, remembering whether it was read to the end."""
+    """A decompressing process's stdout. At the end of the output it waits for the process
+    and raises OSError if it failed (a damaged or cut-off file), from inside the read, as a
+    truncated gzip stream does, so a caller never commits what such a file gave it."""
 
-    def __init__(self, proc):
+    def __init__(self, proc, kind):
         self.proc = proc
-        self.eof = False
+        self.kind = kind
+        self.done = False
+
+    def _finish(self):
+        err = self.proc.stderr.read().decode("utf-8", "replace").strip()
+        rc = self.proc.wait()
+        self.done = True
+        if rc != 0:
+            first = err.splitlines()[0] if err else "exit %d" % rc
+            if first.startswith(self.kind + ": "):
+                first = first[len(self.kind) + 2:]
+            raise OSError("%s: %s" % (self.kind, first))
 
     def __iter__(self):
         for line in self.proc.stdout:
             yield line
-        self.eof = True
+        self._finish()
 
     def read(self, n=-1):
         b = self.proc.stdout.read(n)
         if not b or n < 0:
-            self.eof = True
+            self._finish()
         return b
 
 
-def _close_tool(proc, stream, kind):
-    """Read to the end: a non-zero exit is a damaged file. Stopped early: stop the process."""
+def _close_tool(proc, stream):
+    """Close the pipes; a process that was not read to the end is stopped."""
     proc.stdout.close()
-    if stream.eof:
-        err = proc.stderr.read().decode("utf-8", "replace").strip()
-        proc.stderr.close()
-        if proc.wait() != 0:
-            first = err.splitlines()[0] if err else "exit %d" % proc.returncode
-            if first.startswith(kind + ": "):
-                first = first[len(kind) + 2:]
-            raise OSError("%s: %s" % (kind, first))
-        return
     proc.stderr.close()
-    if proc.poll() is None:
+    if not stream.done and proc.poll() is None:
         proc.terminate()
         try:
             proc.wait(5)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+
+# Splunk runs scripted inputs with its own libraries first on the search path; the system's
+# zstd / lz4 must load the system's libraries, not Splunk's copies of them.
+_SPLUNK_LIB_VARS = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+
+
+def _tool_env():
+    return {k: v for k, v in os.environ.items() if k not in _SPLUNK_LIB_VARS}
 
 
 @contextlib.contextmanager
@@ -445,15 +458,12 @@ def open_ndjson(path, tools=None):
         if not exe:
             raise MissingTool(kind)
         proc = subprocess.Popen([exe, "-dcq", "--", path], stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        stream = _ToolStream(proc)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_tool_env())
+        stream = _ToolStream(proc, kind)
         try:
             yield stream
-        except BaseException:
-            stream.eof = False  # the caller failed: stop the process, keep the caller's error
-            _close_tool(proc, stream, kind)
-            raise
-        _close_tool(proc, stream, kind)
+        finally:
+            _close_tool(proc, stream)
         return
     f = gzip.open(path, "rb") if kind == "gzip" else open(path, "rb")
     try:
@@ -879,6 +889,10 @@ class FieldSample:
                 return [((path + "." + k) if path else k, x) for k, x in v.items()]
             return [(path + "[]", x) for x in v]
 
+        if isinstance(doc, dict) and len(doc) > lim["max_keys"]:
+            # A whole event keyed by data (users, IPs): its keys are data, so none are kept.
+            note("{}", doc, True)
+            return seen
         stack = [(p, x, 1) for p, x in children("", doc)]
         while stack:
             path, v, depth = stack.pop()
