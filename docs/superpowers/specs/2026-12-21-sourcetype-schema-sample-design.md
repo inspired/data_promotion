@@ -45,11 +45,11 @@ The user picked the command.
 
 ### Design
 
-- File names (confirmed by the user): `.ndjson`, `.ndjson.gz`, `.ndjson.zst`,
-  `.ndjson.zstd`, `.ndjson.lz4`. `FILE_RE`, `GUID_RE` and `staged_name` accept all
-  five; the admin guide's layout line says so.
+- File names (confirmed by the user): `.ndjson`, `.ndjson.gz`, `.ndjson.gzip`,
+  `.ndjson.zst`, `.ndjson.zstd`, `.ndjson.lz4`. `FILE_RE`, `GUID_RE` and
+  `staged_name` accept all six; the admin guide's layout line says so.
 - `open_ndjson(path)` picks by extension:
-  - none: `open(path, "rb")`; `.gz`: `gzip.open` (as today);
+  - none: `open(path, "rb")`; `.gz` / `.gzip`: `gzip.open`;
   - `.zst` / `.zstd`: `zstd -dcq -- <path>`; `.lz4`: `lz4 -dcq -- <path>`;
     run with `subprocess.Popen(stdout=PIPE, stderr=PIPE)`, never a shell. The
     yielded object is the process's stdout, so line iteration works unchanged.
@@ -251,7 +251,8 @@ The planner keeps its `day` argument for other callers.
 
 ### Versions and docs
 
-- TA-promotion_agent 3.1.0; promotion_control 3.3.0 with `ui/package.json` and
+- TA-promotion_agent stays 3.0.0 (not yet released; this joins its Unreleased
+  changelog entry); promotion_control 3.3.0 with `ui/package.json` and
   `[install] build` raised (release conventions).
 - `promotion_agent.conf` and `.spec`: the six new settings (four schema limits,
   `zstd_command`, `lz4_command`); `collections.conf`: `promotion_agents.decompress_missing`.
@@ -259,7 +260,7 @@ The planner keeps its `day` argument for other callers.
   `docs/admin-guide.md`: settings; `docs/api.md`: fields response;
   `CHANGELOG.md`.
 - Older agents keep working: their rows have no `schema`, and the page shows
-  "This forwarder's agent is too old to sample fields (needs 3.1.0)" when no
+  "This forwarder's agent is too old to sample fields (needs 3.0.0)" when no
   agent row has a schema but some have samples.
 
 ## Calls made by Claude (check these)
