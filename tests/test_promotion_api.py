@@ -283,7 +283,7 @@ class TestEstimate(ApiBase):
         self.assertEqual(out["largest"]["name"], "hf1")
         self.assertEqual([o["guid"] for o in out["over_limit"]], [GUID])
         hf2 = out["per_forwarder"][1]
-        self.assertEqual((hf2["limit"], hf2["limit_reported"]), (api.DEFAULT_MAX_BYTES_PER_JOB, False))
+        self.assertEqual(hf2["limit"], api.DEFAULT_MAX_BYTES_PER_JOB)
         spl = self.d.searches[-1]["spl"]
         self.assertIn('agent="%s" OR agent="%s"' % (GUID, GUID2), spl)
         self.assertIn("slo=%d, shi=%d" % (H06 - api.FILE_SLACK_SECONDS, H06 + HOUR + api.FILE_SLACK_SECONDS), spl)
@@ -394,13 +394,6 @@ class TestJobs(ApiBase):
 class TestSelect(ApiBase):
     GUID3 = "0D9C1F4E-7B2A-4C3D-9E8F-112233445566"
 
-    def setUp(self):
-        super().setUp()
-        for g in (GUID, GUID2):
-            rec = self.d.kv.get(api.AGENTS, g)
-            rec["agent_version"] = "3.1.0"
-            self.kv_put(api.AGENTS, rec)
-
     def sel(self, **kw):
         e = {"forwarder": GUID2.lower(), "index": "_internal", "earliest": H06, "latest": H06 + HOUR}
         e.update(kw)
@@ -447,30 +440,6 @@ class TestSelect(ApiBase):
         self.assertEqual((e.status, e.field), (400, "select"))
         self.assertIn(self.GUID3, e.message)
 
-    def test_select_refused_for_old_agent(self):
-        rec = self.d.kv.get(api.AGENTS, GUID2)
-        rec["agent_version"] = "2.3.0"
-        self.kv_put(api.AGENTS, rec)
-        e = self.post_err([self.sel()])
-        self.assertEqual((e.status, e.field), (400, "select"))
-        self.assertIn("hf2", e.message)
-        self.assertIn("3.1.0", e.message)
-
-    def test_select_refused_for_released_3_0_0(self):
-        # TA-promotion_agent 3.0.0 shipped (v3.3.0) without select: it would promote the whole range.
-        rec = self.d.kv.get(api.AGENTS, GUID2)
-        rec["agent_version"] = "3.0.0"
-        self.kv_put(api.AGENTS, rec)
-        e = self.post_err([self.sel()])
-        self.assertEqual((e.status, e.field), (400, "select"))
-        self.assertIn("older than 3.1.0", e.message)
-
-    def test_select_refused_for_agent_without_version(self):
-        rec = self.d.kv.get(api.AGENTS, GUID2)
-        del rec["agent_version"]
-        self.kv_put(api.AGENTS, rec)
-        self.assertEqual(self.post_err([self.sel()]).field, "select")
-
     def test_select_dry_run_writes_nothing(self):
         status, out = self.post([self.sel()], dry_run=True)
         self.assertEqual((status, out["dry_run"], out["job"]["select_count"]), (200, True, 1))
@@ -480,11 +449,7 @@ class TestSelect(ApiBase):
         _, out = self.call("POST", "jobs", body={"sourcetype": "splunkd", "earliest": H06, "latest": H06 + HOUR})
         self.assertNotIn("select", out["job"])
 
-    def test_version_tuple(self):
-        self.assertEqual(api.version_tuple("3.0.0"), (3, 0, 0))
-        self.assertEqual(api.version_tuple("3.10.1-beta"), (3, 10, 1))
-        self.assertEqual(api.version_tuple(None), ())
-        self.assertEqual(api.version_tuple("garbage"), ())
+
 
 
 class TestHandleRequest(unittest.TestCase):

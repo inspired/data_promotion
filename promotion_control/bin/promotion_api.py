@@ -55,15 +55,13 @@ EPOCH_RE = re.compile(r"^\d+(\.\d+)?$")
 # Splunk time modifiers (-24h@h, @d, now, -1mon@mon+3h ...); passed as a search time range.
 TIME_MODIFIER_RE = re.compile(r"^[A-Za-z0-9@+\-.:]{1,64}$")
 
-# Add-on defaults (TA-promotion_agent): forwarders before 2.2.0 don't report their limit.
+# Add-on defaults (TA-promotion_agent), for a forwarder that hasn't reported its own.
 DEFAULT_MAX_BYTES_PER_JOB = 53687091200
 FILE_SLACK_SECONDS = 3600
 FORWARDER_STALE_SECONDS = 15 * 60
 MAX_JOBS_LISTED = 1000
-# A job's selection: at most this many (forwarder, index, range) slices, and only for
-# forwarders whose add-on understands it.
+# A job's selection: at most this many (forwarder, index, range) slices.
 MAX_SELECT = 5000
-SELECT_MIN_AGENT_VERSION = (3, 1, 0)
 SELECT_REPLACES = ("forwarders", "earliest", "latest", "index_filter")
 
 log = logging.getLogger("promotion_api")
@@ -172,12 +170,6 @@ def validate_select(v):
             raise ApiError(400, "select: latest must be after earliest", "select")
         out.append({"forwarder": guid, "index": index, "earliest": lo, "latest": hi})
     return sorted(out, key=lambda e: (e["forwarder"], e["index"], e["earliest"], e["latest"]))
-
-
-def version_tuple(s):
-    """'3.0.0' -> (3, 0, 0); a missing or unreadable version -> ()."""
-    m = re.match(r"^\s*(\d+(?:\.\d+)*)", str(s or ""))
-    return tuple(int(x) for x in m.group(1).split(".")) if m else ()
 
 
 def validate_job_id(job_id):
@@ -374,10 +366,8 @@ def summarize_estimate(rows, agents, earliest, latest):
             continue
         g = str(r.get("agent") or "").upper()
         a = by_agent.get(g) or {}
-        reported = _int(a.get("max_bytes_per_job"))
         items.append({"guid": g, "name": a.get("hostname") or g, "bytes": b,
-                      "limit": reported or DEFAULT_MAX_BYTES_PER_JOB,
-                      "limit_reported": bool(reported)})
+                      "limit": _int(a.get("max_bytes_per_job")) or DEFAULT_MAX_BYTES_PER_JOB})
     items.sort(key=lambda x: (-x["bytes"], x["name"]))
     return {"earliest": earliest, "latest": latest, "seconds": latest - earliest,
             "forwarders": len(items), "bytes": sum(i["bytes"] for i in items),
@@ -435,7 +425,7 @@ class Api:
 
     # ---- data ----
     def catalog_times(self):
-        """{agent GUID: when it last published its catalog}. Agents (2.3.0+) only rewrite
+        """{agent GUID: when it last published its catalog}. Agents only rewrite
         catalog rows that changed, so a row's own updated_at is when it last changed."""
         return {str(a.get("guid") or a.get("_key") or "").upper(): _int(a.get("catalog_at"))
                 for a in self.d.kv_query(AGENTS, fields="_key,guid,catalog_at")}
@@ -583,14 +573,6 @@ class Api:
         if not agents:
             raise ApiError(400, "no forwarder holds data for this sourcetype"
                                 + (" among the selected forwarders" if fwd else ""), "sourcetype")
-        if selection is not None:
-            registered = {str(a.get("guid") or "").upper(): a
-                          for a in self.d.kv_query(AGENTS, fields="guid,hostname,agent_version")}
-            old = [(registered.get(a) or {}).get("hostname") or a for a in agents
-                   if version_tuple((registered.get(a) or {}).get("agent_version")) < SELECT_MIN_AGENT_VERSION]
-            if old:
-                raise ApiError(400, "%s run(s) TA-promotion_agent older than 3.1.0, which cannot promote a "
-                                    "selection: upgrade it" % ", ".join(old), "select")
         est = self.estimate(st, fwd, earliest, latest, sources=sources)
         warnings = ["%s would read %d bytes, over its limit of %d (max_bytes_per_job): it will fail "
                     "and promote nothing" % (o["name"], o["bytes"], o["limit"]) for o in est["over_limit"]]

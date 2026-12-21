@@ -237,7 +237,7 @@ All settings, with defaults and explanations, are in [`TA-promotion_agent/defaul
 |---|---|---|
 | `fs_root` | | Root of the edge archive: the Ingest Actions file system destination, or the archive in a mounted bucket. |
 | `fs_mount` | | Mount point that holds `fs_root`. While it isn't mounted, the add-on reads nothing. Set it for every network or FUSE mount; see [When the mount is down](#when-the-mount-is-down). |
-| `max_bytes_per_job` | 50 GiB | Most archive data (as stored, often compressed) a forwarder reads for one job. Over it, the task fails before reading anything. The forwarder reports it in its heartbeat, and the page warns, by forwarder, before a job would exceed it. Forwarders with an add-on before 2.2.0 are assumed to use the default. |
+| `max_bytes_per_job` | 50 GiB | Most archive data (as stored, often compressed) a forwarder reads for one job. Over it, the task fails before reading anything. The forwarder reports it in its heartbeat, and the page warns, by forwarder, before a job would exceed it. |
 | `min_free_bytes` | 10 GiB | Disk space the add-on always leaves free. Checked before every file and while writing. |
 | `max_staged_bytes` | 2 GiB | Most uncompressed data waiting in the staging directory. Above it, the add-on waits for the forwarder to send what is staged before it reads the next file. |
 | `staging_stall_seconds` | 1800 | Fail the task if staged data hasn't shrunk for this long while waiting. |

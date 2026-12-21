@@ -61,7 +61,7 @@ export default function SizeEstimate({ state }) {
                 <Message type="warning">
                     {`${over.length === summary.forwarders ? (over.length === 1 ? 'The forwarder' : `All ${plural(over.length, 'forwarder')}`) : `${formatCount(over.length)} of ${plural(summary.forwarders, 'forwarder')}`} `}
                     {`would read more than ${over.length === 1 ? 'its' : 'their'} limit and promote nothing: `}
-                    {over.slice(0, NAMED).map((r) => `${r.name} (${formatBytes(r.bytes)}, limit ${formatBytes(r.limit)}${r.limit_reported ? '' : ' by default'})`).join('; ')}
+                    {over.slice(0, NAMED).map((r) => `${r.name} (${formatBytes(r.bytes)}, limit ${formatBytes(r.limit)})`).join('; ')}
                     {over.length > NAMED ? `; +${formatCount(over.length - NAMED)} more` : ''}
                     {over.length < summary.forwarders ? '. The other forwarders still promote their share.' : '.'}
                     {' Pick a shorter range and promote the rest as separate jobs, or ask an admin to raise max_bytes_per_job on those forwarders.'}

@@ -1,6 +1,3 @@
-import pytest
-from soar_sdk.exceptions import ActionFailure
-
 from src import handlers as h
 
 OSL = "5A8D3399-FD7B-41CB-B0A9-23CC0BCE0EF8"
@@ -60,19 +57,3 @@ def test_star_lists_every_forwarder(api):
     client, rec = api({("GET", "catalog"): (200, {"items": []})})
     assert h.list_data(client, None, "*") == []
     assert dict(rec.requests[0].url.params) == {"by": "forwarder"}
-
-
-def test_search_head_before_3_1_is_named(api):
-    old = {
-        "items": [
-            {
-                "sourcetype": "splunkd",
-                "day": "2026-11-25",
-                "files": "24",
-                "forwarders": "3",
-            }
-        ]
-    }
-    client, _ = api({("GET", "catalog"): (200, old)})
-    with pytest.raises(ActionFailure, match=r"promotion_control 3\.1\.0"):
-        h.list_data(client, None, None)

@@ -204,7 +204,12 @@ def test_cancel_conflict(api):
         h.cancel_job(client, "J")
 
 
-SLICE = {"forwarder": OSL, "index": "main", "earliest": 1795600800, "latest": 1795604400}
+SLICE = {
+    "forwarder": OSL,
+    "index": "main",
+    "earliest": 1795600800,
+    "latest": 1795604400,
+}
 
 
 def test_promote_with_select_posts_select_only(api):
@@ -214,8 +219,7 @@ def test_promote_with_select_posts_select_only(api):
         sourcetype="splunkd",
         forwarders=None,
         earliest=None,
-        select='[{"forwarder": "%s", "index": "main", "earliest": 1795600800, "latest": 1795604400}]'
-        % OSL,
+        select=f'[{{"forwarder": "{OSL}", "index": "main", "earliest": 1795600800, "latest": 1795604400}}]',
         reject_over_limit=True,
     )
     assert rec.bodies() == [

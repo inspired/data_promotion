@@ -1004,8 +1004,7 @@ def publish_fields(kv, cfg, backend, agent, newest, cache, now=None):
     for st, files in sorted(newest.items()):
         names = [n for n, _ in files]
         hit = cache.get(st)
-        # A summary without "schema" was written by an older agent: sample it once more.
-        if hit and hit.get("files") == names and "schema" in (hit.get("summary") or {}):
+        if hit and hit.get("files") == names and hit.get("summary"):
             entry = hit
         else:
             entry = {"files": names, "sampled_at": now,

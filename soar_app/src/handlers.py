@@ -102,20 +102,14 @@ def list_forwarders(client: PromotionClient, sourcetype: str | None) -> list[dic
 def list_data(
     client: PromotionClient, sourcetype: str | None, forwarder: str | None
 ) -> list[dict]:
-    """What each forwarder holds, per sourcetype (promotion_control 3.1.0: catalog?by=forwarder)."""
+    """What each forwarder holds, per sourcetype (catalog?by=forwarder)."""
     params: dict[str, Any] = {"by": "forwarder"}
     if sourcetype:
         params["sourcetype"] = sourcetype
     if split_values(forwarder) not in ([], ["*"]):
         guids, _ = resolve_with_client(client, forwarder)
         params["forwarder"] = ",".join(guids)
-    rows = _items(client.get("catalog", params))
-    if any("guid" not in r for r in rows):
-        # Before 3.1.0 the API ignores "by" and adds up all forwarders per day.
-        raise ActionFailure(
-            "list data needs promotion_control 3.1.0 or later on the Search Head"
-        )
-    return [numbers(r) for r in rows]
+    return [numbers(r) for r in _items(client.get("catalog", params))]
 
 
 def list_jobs(
@@ -196,7 +190,11 @@ def parse_select(value: list[dict] | str) -> list[dict]:
             value = json.loads(value)
         except ValueError as e:
             raise ActionFailure(f"{SELECT_HELP}: {e}") from None
-    if not isinstance(value, list) or not value or not all(isinstance(s, dict) for s in value):
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(s, dict) for s in value)
+    ):
         raise ActionFailure(SELECT_HELP)
     return value
 

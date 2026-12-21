@@ -296,7 +296,7 @@ describe('field samples', () => {
         const m = mergeFieldSamples([
             { agent: 'a1', events_sampled: 2, json_events: 2, indexed_fields: ['x'], schema: '{oops' },
             { agent: 'a2', events_sampled: 2, json_events: 2, indexed_fields: ['x'], schema: '[{"path":"c","types":["string"],"count":2}]' },
-            { agent: 'a3', events_sampled: 2, indexed_fields: ['x'] }, // agent before 3.0.0
+            { agent: 'a3', events_sampled: 2, indexed_fields: ['x'] }, // no schema in the row
         ]);
         expect(m.schema.map((r) => r.path)).toEqual(['c']);
         expect(m.schemaAgents).toBe(1);

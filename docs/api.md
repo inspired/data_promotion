@@ -60,7 +60,7 @@ curl -k -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 | `target_index` | no | Destination index. Empty means each event's original index. The index must exist on the indexers. |
 | `dry_run` | no | `true`: check everything and return the job and estimate, but don't create it. |
 | `reject_over_limit` | no | `true`: refuse the job when a forwarder would read more than its `max_bytes_per_job`. |
-| `select` | no | Promote exact slices instead of one range: a list of `{"forwarder": <GUID>, "index": <name>, "earliest": <epoch>, "latest": <epoch>}`, at most 5,000. An event is promoted when it is inside one of its forwarder's and index's slices (`earliest` included, `latest` excluded). Replaces `forwarders`, `earliest`, `latest` and `index_filter`, which must then be left out; the job's forwarders and range become those of the slices. Refused for forwarders with TA-promotion_agent older than 3.1.0. |
+| `select` | no | Promote exact slices instead of one range: a list of `{"forwarder": <GUID>, "index": <name>, "earliest": <epoch>, "latest": <epoch>}`, at most 5,000. An event is promoted when it is inside one of its forwarder's and index's slices (`earliest` included, `latest` excluded). Replaces `forwarders`, `earliest`, `latest` and `index_filter`, which must then be left out; the job's forwarders and range become those of the slices. |
 
 The answer is `201 Created`:
 
@@ -79,7 +79,7 @@ The answer is `201 Created`:
 
 A job with `select` also carries `select` (the slices, as a JSON string) and `select_count`.
 
-Every promoted event carries two indexed fields: `promote_job=<job id>` and `edge_forwarder=<GUID of the forwarder that wrote the archive file>` (from TA-promotion_agent 3.1.0). To see which hours of a forwarder's data are already in Splunk:
+Every promoted event carries two indexed fields: `promote_job=<job id>` and `edge_forwarder=<GUID of the forwarder that wrote the archive file>`. To see which hours of a forwarder's data are already in Splunk:
 
 ```
 | tstats count WHERE edge_forwarder=<GUID> sourcetype=<st> BY _time span=1h index
@@ -118,13 +118,13 @@ The job also carries progress: `files_total`, `files_done`, `bytes_read`, `event
 {
   "earliest": 1795996800, "latest": 1796083200, "seconds": 86400,
   "forwarders": 2, "bytes": 61200000000,
-  "largest": { "guid": "5A8D…", "name": "hf-osl-0001", "bytes": 58000000000, "limit": 53687091200, "limit_reported": true },
-  "over_limit": [ { "guid": "5A8D…", "name": "hf-osl-0001", "bytes": 58000000000, "limit": 53687091200, "limit_reported": true } ],
+  "largest": { "guid": "5A8D…", "name": "hf-osl-0001", "bytes": 58000000000, "limit": 53687091200 },
+  "over_limit": [ { "guid": "5A8D…", "name": "hf-osl-0001", "bytes": 58000000000, "limit": 53687091200 } ],
   "per_forwarder": [ "…" ]
 }
 ```
 
-`limit_reported` is false for forwarders whose add-on is older than 2.2.0; the default limit (50 GB) is assumed for them.
+A forwarder that hasn't reported its `max_bytes_per_job` is assumed to use the default, 50 GB.
 
 A row of `GET forwarders`:
 
@@ -151,7 +151,7 @@ A row of `GET fields?sourcetype=<st>`:
 }
 ```
 
-`schema` is a JSON string: a list of field paths (`a.b`, `items[].id`), their JSON types, and how many of the `json_events` had each, most common first. `truncated` marks a path that wasn't walked further (too deep, or an object with too many keys); the path `{}` stands for events whose top level is such an object. `schema_truncated` is true when the sample had more paths than the add-on keeps. Rows from add-ons before 3.0.0 have no schema (since 3.3.0).
+`schema` is a JSON string: a list of field paths (`a.b`, `items[].id`), their JSON types, and how many of the `json_events` had each, most common first. `truncated` marks a path that wasn't walked further (too deep, or an object with too many keys); the path `{}` stands for events whose top level is such an object. `schema_truncated` is true when the sample had more paths than the add-on keeps.
 
 `GET catalog?by=forwarder` says which forwarders hold which sourcetypes: one row per forwarder and sourcetype, sorted by forwarder. Narrow it with `?sourcetype=` and `?forwarder=<GUIDs>`. Added in 3.1.0.
 

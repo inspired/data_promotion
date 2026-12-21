@@ -169,11 +169,13 @@ test('mixed raw and JSON events', async () => {
     expect(text()).toContain('80 / 80 · 100 %');
 });
 
-test('old agents only', async () => {
-    fetchFieldSamples.mockResolvedValueOnce([{ agent: 'a1', indexes: ['main'], indexed_fields: [], events_sampled: 200, sampled_at: 1 }]);
-    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('old1')} rows={stRows('old1')} />);
+test('unreadable schema', async () => {
+    fetchFieldSamples.mockResolvedValueOnce([{ agent: 'a1', indexes: ['main'], indexed_fields: ['node_guid'], events_sampled: 200, sampled_at: 1, schema: '{oops' }]);
+    const { text } = await render(<SourcetypesTable onPick={() => {}} forwarders={stFwd('bad1')} rows={stRows('bad1')} />);
     await expandFirst();
-    expect(text()).toContain('too old to sample fields (needs 3.0.0)');
+    expect(text()).toContain('The field sample could not be read.');
+    expect(text()).not.toContain('too old');
+    expect(text()).toContain('node_guid');
 });
 
 test('nothing sampled yet', async () => {
@@ -398,7 +400,7 @@ const GIB = 1024 ** 3;
 // API estimate (GET estimate) from [guid, name, GiB, limit GiB or null for the default].
 const estimateSummary = (rows) => {
     const per = rows.map(([guid, name, gib, limitGib]) => ({
-        guid, name, bytes: gib * GIB, limit: (limitGib || 50) * GIB, limit_reported: !!limitGib,
+        guid, name, bytes: gib * GIB, limit: (limitGib || 50) * GIB,
     })).sort((a, b) => b.bytes - a.bytes);
     return {
         forwarders: per.length,
@@ -439,7 +441,7 @@ test('PromotionPlanner warns about forwarders over their limit, by name', async 
     ]);
     expect(text()).toContain('2 of 3 forwarders would read more than their limit and promote nothing');
     expect(text()).toContain('hf-osl-0001 (72.0 GB, limit 50.0 GB)');
-    expect(text()).toContain('hf-ams-0002 (60.0 GB, limit 50.0 GB by default)');
+    expect(text()).toContain('hf-ams-0002 (60.0 GB, limit 50.0 GB)');
     expect(text()).toContain('The other forwarders still promote their share.');
 });
 

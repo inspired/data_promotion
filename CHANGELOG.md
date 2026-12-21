@@ -7,12 +7,9 @@ Each release lists the version of the Search Head app and of the agent add-on. D
 `promotion_control` 3.4.0 · `TA-promotion_agent` 3.1.0 · `data_promotion_soar` 1.1.0
 
 ### Changes
-- **Promoted events name their forwarder.** Each promoted event carries the indexed field `edge_forwarder`, the GUID of the forwarder that wrote the archive file, next to `promote_job`. Search for what a forwarder's archive has already delivered with `| tstats count WHERE edge_forwarder=<GUID> BY _time span=1h`. Events promoted before this version have no `edge_forwarder`.
-- **Promote exact slices.** A job can carry a selection: a list of forwarder, index and time range. The add-on promotes only events inside one of them, so a playbook can fill the gaps in what is already promoted with one job. A job's panel shows its selection, and **Promote again** sends it again. Forwarders need TA-promotion_agent 3.1.0: the API refuses a selection for older ones.
+- **Promoted events name their forwarder.** Each promoted event carries the indexed field `edge_forwarder`, the GUID of the forwarder that wrote the archive file, next to `promote_job`. Search for what a forwarder's archive has already delivered with `| tstats count WHERE edge_forwarder=<GUID> BY _time span=1h`.
+- **Promote exact slices.** A job can carry a selection: a list of forwarder, index and time range. The add-on promotes only events inside one of them, so a playbook can fill the gaps in what is already promoted with one job. A job's panel shows its selection, and **Promote again** sends it again.
 - **SOAR: promote exact slices.** The **promote data** action takes `select`, a JSON list of forwarder, index and time range slices. See the [SOAR app release notes](soar_app/release_notes/unreleased.md).
-
-### Install / upgrade
-- Upgrade the forwarders to TA-promotion_agent 3.1.0 before you promote selections to them, and the Search Head to `promotion_control` 3.4.0.
 
 ## 3.3.0 (2026-12-21)
 

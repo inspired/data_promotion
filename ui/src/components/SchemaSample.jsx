@@ -70,7 +70,7 @@ export default function SchemaSample({ sourcetype }) {
         return (
             <Stack $gap="small">
                 <Typography as="p" color="muted">{header}</Typography>
-                <P>This forwarder&apos;s agent is too old to sample fields (needs 3.0.0).</P>
+                <P>The field sample could not be read.</P>
                 <IndexedFields fields={sample.fields} />
             </Stack>
         );

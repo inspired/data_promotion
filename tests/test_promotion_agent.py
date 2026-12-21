@@ -1139,13 +1139,6 @@ class TestFieldSampling(Base):
         self.assertEqual([r["path"] for r in schema], ["user", "user.name"])
         self.assertEqual((row["json_events"], row["raw_events"], row["schema_truncated"]), (3, 0, False))
 
-    def test_old_field_cache_resampled(self):
-        self.write_hour(H06, [event(H06 + 1)])
-        cache = self.publish(now=100)
-        del cache["splunkd"]["summary"]["schema"]  # written by an agent before 3.0.0
-        self.publish(cache, now=200)
-        self.assertIn("schema", self.kv.get(ra.FIELDS, "%s|splunkd" % GUID))
-
     def test_schema_limits_apply_when_publishing(self):
         self.cfg.cp.read_dict({"agent": {"schema_max_paths": "1"}})
         self.write_hour(H06, [dict(event(H06), event=json.dumps({"a": 1, "b": 2}))])
