@@ -2,9 +2,9 @@
 
 Each release lists the version of the Search Head app and of the agent add-on. Download them from [Releases](../../releases).
 
-## Unreleased
+## 3.3.0 (2026-12-21)
 
-`TA-promotion_agent` 3.0.0 · `promotion_control` 3.3.0 · `data_promotion_soar` 1.0.0 (unchanged)
+`promotion_control` 3.3.0 · `TA-promotion_agent` 3.0.0 · `data_promotion_soar` 1.0.0 (unchanged)
 
 ### Changes
 - **See what a sourcetype contains before you promote it.** Expand a sourcetype under **Available data** to see the fields of its JSON events, from a sample of the newest files: each field's path, its type, and how many sampled events had it. Sampled from the lines the add-on already reads for index suggestions, so it costs no extra reads. Field values are never sent. New settings `schema_max_depth`, `schema_max_keys`, `schema_max_paths` and `schema_max_path_length`.
