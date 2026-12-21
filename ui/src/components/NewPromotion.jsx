@@ -216,7 +216,8 @@ export default function NewPromotion({ catalog, forwarders, onSubmitted, onOpenT
             />
             <Card.Body>
                 <Stack>
-                    <Row>
+                    {/* Both rows have the same two columns, so the right-hand fields line up. */}
+                    <Row data-test="form-row">
                         <Field>
                             <ControlGroup
                                 label="Sourcetype"
@@ -260,26 +261,30 @@ export default function NewPromotion({ catalog, forwarders, onSubmitted, onOpenT
                             </ControlGroup>
                         </Field>
                     </Row>
-                    <Row>
-                        <Field $flex="3 1 360px">
+                    <Row data-test="form-row">
+                        <Field>
                             <ControlGroup label="Forwarders" labelPosition="top" help={forwarderHelp}>
                                 <ForwarderPicker forwarders={candidates} values={selected} onChange={setSelected} />
                             </ControlGroup>
                         </Field>
-                        <Field $flex="1 1 200px">
-                            <IndexFilterField sourcetype={sourcetype} value={indexFilter} onChange={setIndexFilter} />
+                        <Field>
+                            <Row>
+                                <Field $flex="1 1 180px">
+                                    <IndexFilterField sourcetype={sourcetype} value={indexFilter} onChange={setIndexFilter} />
+                                </Field>
+                                <Field $flex="1 1 180px">
+                                    <TargetIndexField value={targetIndex} onChange={setTargetIndex} />
+                                </Field>
+                                <ButtonSlot>
+                                    <Button
+                                        appearance="primary"
+                                        label={busy ? 'Submitting…' : 'Promote'}
+                                        disabled={busy || !!formError}
+                                        onClick={submit}
+                                    />
+                                </ButtonSlot>
+                            </Row>
                         </Field>
-                        <Field $flex="1 1 200px">
-                            <TargetIndexField value={targetIndex} onChange={setTargetIndex} />
-                        </Field>
-                        <ButtonSlot>
-                            <Button
-                                appearance="primary"
-                                label={busy ? 'Submitting…' : 'Promote'}
-                                disabled={busy || !!formError}
-                                onClick={submit}
-                            />
-                        </ButtonSlot>
                     </Row>
                     <SizeEstimate state={estimate} />
                     <TargetIndexNotice value={targetIndex} />

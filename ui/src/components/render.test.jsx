@@ -306,6 +306,19 @@ test('JobsTable paginates', async () => {
     expect(text()).not.toContain('job-29');
 });
 
+test('NewPromotion form rows share two columns', async () => {
+    await render(<NewPromotion catalog={[]} forwarders={fwd} onSubmitted={() => {}} />);
+    const rows = [...document.querySelectorAll('[data-test="form-row"]')];
+    expect(rows).toHaveLength(2);
+    rows.forEach((r) => expect(r.children).toHaveLength(2));
+    // The right column starts with Time range above and Index filter below, so they line up.
+    expect(rows[0].children[1].textContent).toMatch(/^Time range/);
+    expect(rows[1].children[1].textContent).toMatch(/^Index filter/);
+    // Promote sits in a labelled slot like the fields, so its box lines up with theirs.
+    const promote = [...rows[1].querySelectorAll('button')].find((b) => b.textContent === 'Promote');
+    expect(promote.closest('[data-test="control-group"]')).not.toBeNull();
+});
+
 test('NewPromotion renders the form', async () => {
     const { text } = await render(<NewPromotion catalog={[{ sourcetype: 'splunkd', days: 1, files: 7, bytes: 1, firstDay: '2026-11-19', lastDay: '2026-11-19' }]} forwarders={fwd} onSubmitted={() => {}} />);
     expect(text()).toContain('Forwarders');

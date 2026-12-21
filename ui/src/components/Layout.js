@@ -3,6 +3,8 @@
  * follows the active Splunk theme (light / dark, enterprise / prisma) without any
  * hard-coded colors or sizes.
  */
+import React from 'react';
+import ControlGroup from '@splunk/react-ui/ControlGroup';
 import styled from 'styled-components';
 import { variables } from '@splunk/themes';
 
@@ -33,11 +35,13 @@ export const Field = styled.div`
     min-width: 0;
 `;
 
-/** Aligns a button with fields whose labels sit on top. */
-export const ButtonSlot = styled.div`
-    align-self: flex-end;
-    padding-bottom: ${variables.spacingLarge};
-`;
+/** A button next to fields whose labels sit on top: the same label / control / help
+ * structure as theirs, with an empty label and help, so the boxes line up exactly. */
+export const ButtonSlot = ({ children }) => (
+    <ControlGroup label={'\u00a0'} labelPosition="top" help={'\u00a0'}>
+        {children}
+    </ControlGroup>
+);
 
 /** SidePanel inner element: a full-height column, so the body below the header can scroll. */
 export const SIDE_PANEL_INNER = { display: 'flex', flexDirection: 'column', width: 600, maxWidth: '100vw' };
