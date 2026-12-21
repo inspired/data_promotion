@@ -4,8 +4,11 @@ import Paginator from '@splunk/react-ui/Paginator';
 import Search from '@splunk/react-ui/Search';
 import Table from '@splunk/react-ui/Table';
 import Typography from '@splunk/react-ui/Typography';
-import { formatBytes, formatCount, formatEpochShort, paginate } from '../lib/promotion';
+import {
+    formatBytes, formatCount, formatEpochShort, forwardersWithSourcetype, paginate, summarizeCatalog,
+} from '../lib/promotion';
 import { Field, Row, Stack } from './Layout';
+import SchemaSample from './SchemaSample';
 import { AgentStatus } from './Status';
 
 const PAGE_SIZE = 50;
@@ -33,11 +36,18 @@ function sortRows(rows, key, dir) {
     });
 }
 
-/** A searchable, sortable, paginated table: the Design System table pattern. */
-function DataTable({ rows, columns, rowKey, filterKeys, filterPlaceholder, emptyText, summary, initialSort }) {
+/** A searchable, sortable, paginated table: the Design System table pattern.
+ * expansion: optional (row) => content shown when the row is expanded. */
+function DataTable({ rows, columns, rowKey, filterKeys, filterPlaceholder, emptyText, summary, initialSort, expansion }) {
     const [filter, setFilter] = useState('');
     const [page, setPage] = useState(1);
     const [sort, setSort] = useState(initialSort);
+    const [expanded, setExpanded] = useState(() => new Set());
+    const toggle = (key) => setExpanded((prev) => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key); else next.add(key);
+        return next;
+    });
 
     const filtered = useMemo(() => {
         const f = filter.trim().toLowerCase();
@@ -69,7 +79,7 @@ function DataTable({ rows, columns, rowKey, filterKeys, filterPlaceholder, empty
             {filtered.length === 0 ? (
                 <Typography as="p" color="muted">{rows.length ? 'Nothing matches the filter.' : emptyText}</Typography>
             ) : (
-                <Table headType="docked">
+                <Table headType="docked" rowExpansion={expansion ? 'controlled' : undefined}>
                     <Table.Head>
                         {columns.map((c) => (
                             <Table.HeadCell
@@ -85,7 +95,20 @@ function DataTable({ rows, columns, rowKey, filterKeys, filterPlaceholder, empty
                     </Table.Head>
                     <Table.Body>
                         {pageRows.map((r) => (
-                            <Table.Row key={rowKey(r)}>
+                            <Table.Row
+                                key={rowKey(r)}
+                                {...(expansion ? {
+                                    expanded: expanded.has(rowKey(r)),
+                                    onExpansion: () => toggle(rowKey(r)),
+                                    expansionRow: (
+                                        <Table.Row key={`${rowKey(r)}-expansion`}>
+                                            <Table.Cell colSpan={columns.length + 1}>
+                                                {expanded.has(rowKey(r)) ? expansion(r) : null}
+                                            </Table.Cell>
+                                        </Table.Row>
+                                    ),
+                                } : {})}
+                            >
                                 {columns.map((c) => (
                                     <Table.Cell key={c.key} align={c.align}>
                                         {c.render ? c.render(r) : r[c.key]}
@@ -105,22 +128,22 @@ function DataTable({ rows, columns, rowKey, filterKeys, filterPlaceholder, empty
     );
 }
 
-const partitionColumns = (onPick) => [
+const sourcetypeColumns = (onPick) => [
     {
         key: 'sourcetype',
         label: 'Sourcetype',
         render: (r) => <Link to="#" onClick={(e) => { e.preventDefault(); onPick(r.sourcetype); }}>{r.sourcetype}</Link>,
     },
     {
-        key: 'day',
-        label: 'Day (UTC)',
-        render: (r) => <Link to="#" onClick={(e) => { e.preventDefault(); onPick(r.sourcetype, r.day); }}>{r.day}</Link>,
+        key: 'earliest',
+        label: 'Data (UTC)',
+        render: (r) => (r.earliest ? `${formatEpochShort(r.earliest)} – ${formatEpochShort(r.latest)}` : '–'),
     },
+    { key: 'days', label: 'Days', align: 'right', render: (r) => formatCount(r.days) },
     { key: 'forwarders', label: 'Forwarders', align: 'right', render: (r) => formatCount(r.forwarders) },
     { key: 'files', label: 'Files', align: 'right', render: (r) => formatCount(r.files) },
     { key: 'bytes', label: 'Size', align: 'right', render: (r) => formatBytes(r.bytes) },
-    { key: 'earliest', label: 'First hour', render: (r) => formatEpochShort(r.earliest) },
-    { key: 'latest', label: 'Last hour', render: (r) => formatEpochShort(r.latest) },
+    { key: 'updated', label: 'Updated', render: (r) => ago(r.updated) },
 ];
 
 const mono = (v) => <Typography as="span" variant="monoSmallBody">{v}</Typography>;
@@ -167,28 +190,25 @@ const forwarderColumns = (onOpen) => [
     { key: 'last_seen', label: 'Last seen', render: (r) => ago(r.last_seen) },
 ];
 
-/** What the forwarders hold: per sourcetype and UTC day. */
-export function PartitionsTable({ rows, onPick }) {
-    const typed = useMemo(() => rows.map((r) => ({
-        ...r,
-        forwarders: Number(r.forwarders || 0),
-        files: Number(r.files || 0),
-        bytes: Number(r.bytes || 0),
-        earliest: Number(r.earliest || 0),
-        latest: Number(r.latest || 0),
-    })), [rows]);
-    const columns = useMemo(() => partitionColumns(onPick), [onPick]);
-    const updated = rows.reduce((m, r) => Math.max(m, Number(r.updated_at || 0)), 0);
+/** What the forwarders hold: one row per sourcetype; expand a row to see its sampled fields. */
+export function SourcetypesTable({ rows, forwarders, onPick }) {
+    const typed = useMemo(() => summarizeCatalog(rows).map((s) => ({
+        ...s,
+        forwarders: forwardersWithSourcetype(forwarders || [], s.sourcetype).length,
+    })), [rows, forwarders]);
+    const columns = useMemo(() => sourcetypeColumns(onPick), [onPick]);
+    const updated = typed.reduce((m, r) => Math.max(m, r.updated || 0), 0);
     return (
         <DataTable
             rows={typed}
             columns={columns}
-            rowKey={(r) => r._key || `${r.sourcetype}|${r.day}`}
-            filterKeys={['sourcetype', 'day']}
-            filterPlaceholder="Filter by sourcetype or day"
+            rowKey={(r) => r.sourcetype}
+            filterKeys={['sourcetype']}
+            filterPlaceholder="Filter by sourcetype"
             emptyText="No forwarder has published its catalog yet."
-            summary={(n) => `${formatCount(n)} partitions · times in UTC · catalog updated ${ago(updated)} · click a sourcetype or day to promote it on a timeline`}
-            initialSort={{ key: 'day', dir: 'desc' }}
+            summary={(n) => `${formatCount(n)} sourcetype${n === 1 ? '' : 's'} · times in UTC · catalog updated ${ago(updated)} · click a sourcetype to pick a time range and promote it; expand it to see its fields`}
+            initialSort={{ key: 'sourcetype', dir: 'asc' }}
+            expansion={(r) => <SchemaSample sourcetype={r.sourcetype} />}
         />
     );
 }

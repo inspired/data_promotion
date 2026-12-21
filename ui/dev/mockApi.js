@@ -24,10 +24,39 @@ export const fetchForwarders = async () => Array.from({ length: N }, (_, i) => (
     version: '2.2.0', max_bytes_per_job: i % 50 === 0 ? 107374182400 : 53687091200,
     decompress_missing: i % 300 === 7 ? ['zstd'] : [],
 })).sort((x, y) => x.label.localeCompare(y.label));
+// Schema samples: cloudtrail is JSON (and hits the field cap), splunkd and syslog are raw text,
+// pan:traffic mixes both, WinEventLog comes from agents too old to sample fields.
+const cloudtrail = [
+    ['eventVersion', ['string']], ['eventTime', ['string']], ['eventSource', ['string']], ['eventName', ['string']],
+    ['awsRegion', ['string']], ['sourceIPAddress', ['string']], ['userAgent', ['string']],
+    ['userIdentity', ['object']], ['userIdentity.type', ['string']], ['userIdentity.arn', ['string']],
+    ['userIdentity.accountId', ['string']], ['userIdentity.sessionContext', ['object']],
+    ['userIdentity.sessionContext.attributes.mfaAuthenticated', ['string']],
+    ['requestParameters', ['null', 'object']], ['requestParameters.bucketName', ['string']],
+    ['responseElements', ['null', 'object']], ['resources', ['array']], ['resources[].ARN', ['string']],
+    ['errorCode', ['string']], ['readOnly', ['boolean']], ['eventCategory', ['string']],
+    ['tlsDetails', ['object']], ['tlsDetails.tlsVersion', ['string']],
+    ...Array.from({ length: 60 }, (_, k) => [`additionalEventData.key${k}`, ['string']]),
+];
+const schemaFor = (st, i) => {
+    if (st === 'aws:cloudtrail') {
+        return JSON.stringify(cloudtrail.map(([path, types], k) => ({
+            path, types, count: Math.max(1, 600 - k * (k < 10 ? 2 : 9) - (i % 7)), truncated: path === 'userIdentity.sessionContext',
+        })));
+    }
+    if (st === 'pan:traffic') return JSON.stringify([{ path: 'rule', types: ['string'], count: 200 }, { path: 'bytes', types: ['integer'], count: 190 }]);
+    return '[]';
+};
 export const fetchFieldSamples = async (st) => Array.from({ length: 40 }, (_, i) => ({
     agent: G(i), events_sampled: 600, sampled_at: now - 300,
     indexes: st === 'splunkd' ? ['_internal', ...(i % 3 ? [] : ['_audit'])] : ['main', ...(i % 4 ? [] : [`${st.split(':')[0]}_archive`])],
     indexed_fields: i % 2 ? ['node_guid'] : [],
+    ...(st === 'WinEventLog' ? {} : {
+        schema: schemaFor(st, i),
+        json_events: { 'aws:cloudtrail': 600, 'pan:traffic': 200 }[st] || 0,
+        raw_events: { 'aws:cloudtrail': 0, 'pan:traffic': 400 }[st] ?? 600,
+        schema_truncated: st === 'aws:cloudtrail',
+    }),
 }));
 const base = { sourcetype: 'splunkd', index_filter: '*', earliest: 1795046400, latest: 1795179600, submitted_by: 'admin' };
 export const fetchJobs = async () => [

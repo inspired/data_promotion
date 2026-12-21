@@ -13,6 +13,7 @@ import {
     canCancel,
     formatBytes,
     indexOptions,
+    formatPresence,
     mergeFieldSamples,
     formatCount,
     formatDuration,
@@ -248,6 +249,13 @@ test('every status has a tone, an icon and a label', () => {
     }));
     expect(statusMeta('weird')).toMatchObject({ label: 'weird', tone: 'neutral' });
     expect(agentStatusMeta(undefined).label).toBe('Not registered');
+});
+
+test('formatPresence shows 100 % and 0 % only when exact', () => {
+    expect(formatPresence(23885, 24000)).toBe('23,885 / 24,000 · 99 %');
+    expect(formatPresence(24000, 24000)).toBe('24,000 / 24,000 · 100 %');
+    expect(formatPresence(1, 24000)).toBe('1 / 24,000 · 1 %');
+    expect(formatPresence(200, 400)).toBe('200 / 400 · 50 %');
 });
 
 describe('field samples', () => {

@@ -5,7 +5,7 @@ import P from '@splunk/react-ui/Paragraph';
 import TabLayout from '@splunk/react-ui/TabLayout';
 import WaitSpinner from '@splunk/react-ui/WaitSpinner';
 import AgentView from './components/AgentView';
-import { ForwardersTable, PartitionsTable } from './components/Catalog';
+import { ForwardersTable, SourcetypesTable } from './components/Catalog';
 import JobPanel from './components/JobPanel';
 import JobsTable from './components/JobsTable';
 import { Page, Stack } from './components/Layout';
@@ -133,7 +133,7 @@ export default function DataPromotion() {
                     )}
                 </TabLayout.Panel>
                 <TabLayout.Panel label={`Available data (${formatCount(catalog.length)} sourcetypes)`} panelId="catalog">
-                    <PartitionsTable rows={catalogRows} onPick={openPlanner} />
+                    <SourcetypesTable rows={catalogRows} forwarders={forwarders} onPick={openPlanner} />
                 </TabLayout.Panel>
                 <TabLayout.Panel label={`Forwarders (${formatCount(forwarders.length)})`} panelId="forwarders">
                     <ForwardersTable forwarders={forwarders} onOpen={openAgent} />

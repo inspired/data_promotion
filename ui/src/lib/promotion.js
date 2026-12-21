@@ -422,3 +422,11 @@ const TOOL_EXT = { zstd: '.zst', lz4: '.lz4' };
 export function missingToolMessage(kind) {
     return `${kind} is not installed on this forwarder; its ${TOOL_EXT[kind] || `.${kind}`} files cannot be sampled or promoted. Install ${kind} or set ${kind}_command.`;
 }
+
+/** "412 / 500 · 82 %": how many sampled JSON events had a field. 100 % and 0 % only when exact. */
+export function formatPresence(count, total) {
+    let pct = total ? Math.round((100 * count) / total) : 0;
+    if (pct === 100 && count < total) pct = 99;
+    if (pct === 0 && count > 0) pct = 1;
+    return `${formatCount(count)} / ${formatCount(total)} · ${pct} %`;
+}
