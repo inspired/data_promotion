@@ -15,6 +15,70 @@ table also changes from one row per sourcetype and UTC day to **one row per
 sourcetype**; the time range is picked in the timeline planner, which clicking a
 sourcetype already opens.
 
+The work has two parts, built in this order on one branch:
+
+1. **Compressed archives** (a fix): read every format Ingest Actions writes.
+2. **Schema sample** (the feature): everything below Part 1.
+
+## Part 1 — Compressed archives
+
+### Problem
+
+Ingest Actions destinations compress with `none | gzip | lz4 | zstd`, and the
+`[rfs]` default is **zstd**. The agent accepts only `*.ndjson` and
+`*.ndjson.gz` (`FILE_RE`, `GUID_RE`), so a zstd or lz4 archive is never listed:
+no catalog, no sample, and promotions end with "no files", without an error.
+The test destination (`rfs:filesystem`) sets `compression = none`, which is why
+this has not shown up.
+
+### Approaches
+
+- **Decompress with the `zstd` / `lz4` command on the forwarder (chosen).**
+  Agent stays standard-library only; fast; needs the tools installed on every
+  forwarder with such files, so a missing tool must be reported loudly.
+- Vendored compiled decompressor: nothing to install, but per-platform and
+  per-Python builds inside the TA.
+- Python 3.14 `compression.zstd`, then a vendored module, then the command:
+  most coverage, most code paths. Splunk's Python is older than 3.14 today.
+
+The user picked the command.
+
+### Design
+
+- File names (confirmed by the user): `.ndjson`, `.ndjson.gz`, `.ndjson.zst`,
+  `.ndjson.zstd`, `.ndjson.lz4`. `FILE_RE`, `GUID_RE` and `staged_name` accept all
+  five; the admin guide's layout line says so.
+- `open_ndjson(path)` picks by extension:
+  - none: `open(path, "rb")`; `.gz`: `gzip.open` (as today);
+  - `.zst` / `.zstd`: `zstd -dcq -- <path>`; `.lz4`: `lz4 -dcq -- <path>`;
+    run with `subprocess.Popen(stdout=PIPE, stderr=PIPE)`, never a shell. The
+    yielded object is the process's stdout, so line iteration works unchanged.
+  - On close: if the stream was read to EOF and the process exited non-zero,
+    raise `OSError("zstd: <stderr first line>")`, which callers already treat like
+    a truncated gzip stream. If the caller stopped early (sampling reads only the
+    head), terminate the process and ignore its exit status.
+- New `[agent]` settings: `zstd_command = zstd`, `lz4_command = lz4`: a command
+  name looked up on `PATH`, or an absolute path (a scripted input's `PATH` can be
+  short). Resolved with `shutil.which` once per run.
+- **Missing tool, said loudly:**
+  - Listing needs no decompression, so the catalog still lists these files.
+  - The heartbeat adds `decompress_missing` (array, e.g. `["zstd"]`) to
+    `promotion_agents` when the archive holds files of a format whose tool is
+    missing; empty otherwise. The page shows it as a warning on that forwarder in
+    the forwarder table and its `AgentView`: "zstd is not installed on this
+    forwarder; its .zst files cannot be sampled or promoted. Install zstd or set
+    zstd_command."
+  - Sampling skips such files with one warning log line per run per tool.
+  - A task whose selected files need a missing tool fails **before** reading any
+    file, with the same message.
+- `max_bytes_per_job` keeps counting bytes as stored.
+- Tests: real `.zst`, `.zstd`, `.lz4` and `.gz` fixtures written with the local
+  tools (skipped when the tool is absent); a corrupt file fails the task; a
+  missing tool fails the task early and sets `decompress_missing`; sampling reads
+  only the head and leaves no process behind.
+
+## Part 2 — Schema sample
+
 ## Goals
 
 - **Schema sample at the edge:** for every sourcetype, the agent publishes a flat
@@ -189,7 +253,8 @@ The planner keeps its `day` argument for other callers.
 
 - TA-promotion_agent 3.1.0; promotion_control 3.3.0 with `ui/package.json` and
   `[install] build` raised (release conventions).
-- `promotion_agent.conf` and `.spec`: the four new settings.
+- `promotion_agent.conf` and `.spec`: the six new settings (four schema limits,
+  `zstd_command`, `lz4_command`); `collections.conf`: `promotion_agents.decompress_missing`.
 - `docs/user-guide.md`: catalog table section and screenshot note;
   `docs/admin-guide.md`: settings; `docs/api.md`: fields response;
   `CHANGELOG.md`.
@@ -207,6 +272,9 @@ The planner keeps its `day` argument for other callers.
 - Schema stored as a JSON string, not a KV array of objects, so the page and API
   handle it as one value.
 - The schema is fetched lazily on expand, not with the catalog.
+- lz4 is handled like zstd although only zstd was raised.
+- Missing decompressors are shown per forwarder via the heartbeat, and a task
+  fails before reading anything rather than part-way.
 
 ## Left to the builder
 
