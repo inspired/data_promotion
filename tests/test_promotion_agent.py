@@ -3,6 +3,7 @@ import copy
 import datetime
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -74,6 +75,23 @@ def event(t, index="_internal", st="splunkd", fields=True):
     return ev
 
 
+def compress(body, fmt):
+    """Compress like Ingest Actions would, with the gzip module or the local zstd / lz4 CLI."""
+    import gzip
+    import subprocess
+    if fmt is None:
+        return body
+    if fmt in ("gz", "gzip"):
+        return gzip.compress(body)
+    tool = "zstd" if fmt in ("zst", "zstd") else "lz4"
+    return subprocess.run([tool, "-c", "-q"], input=body, stdout=subprocess.PIPE, check=True).stdout
+
+
+HAVE_ZSTD = bool(shutil.which("zstd"))
+HAVE_LZ4 = bool(shutil.which("lz4"))
+ALL_FORMATS = [None, "gz", "gzip"] + (["zst", "zstd"] if HAVE_ZSTD else []) + (["lz4"] if HAVE_LZ4 else [])
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -93,17 +111,17 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write_hour(self, start, events, st="splunkd", gz=False, guid=GUID):
+    def write_hour(self, start, events, st="splunkd", gz=False, guid=GUID, fmt=None, body=None):
         d = datetime.datetime.fromtimestamp(start, datetime.timezone.utc)
         p = os.path.join(self.dumps, "year=%d" % d.year, "month=%02d" % d.month,
                          "day=%02d" % d.day, "sourcetype=%s" % st)
         os.makedirs(p, exist_ok=True)
         name = "events_%d_%d_0_000000_%s.ndjson" % (start + HOUR, start, guid)
-        body = "".join(json.dumps(e) + "\n" for e in events).encode()
-        if gz:
-            import gzip
-            name += ".gz"
-            body = gzip.compress(body)
+        if body is None:
+            body = "".join(json.dumps(e) + "\n" for e in events).encode()
+            body = compress(body, fmt or ("gz" if gz else None))
+        if fmt or gz:
+            name += "." + (fmt or "gz")
         with open(os.path.join(p, name), "wb") as f:
             f.write(body)
         return name
@@ -177,6 +195,83 @@ class TestStaging(unittest.TestCase):
         base = "events_1795071600_1795068000_0_000000_%s" % GUID
         for src in (base + ".ndjson", base + ".ndjson.gz"):
             self.assertEqual(ra.staged_name(src), base + ".stash_hec")
+
+
+class CompressionTest(Base):
+    ENDINGS = [".ndjson", ".ndjson.gz", ".ndjson.gzip", ".ndjson.zst", ".ndjson.zstd", ".ndjson.lz4"]
+
+    def test_file_re_accepts_all_endings(self):
+        base = "events_1795071600_1795068000_0_000000_%s" % GUID
+        for end in self.ENDINGS:
+            self.assertTrue(ra.FILE_RE.match(base + end), end)
+            self.assertEqual(ra.parse_writer_guid(base + end), GUID, end)
+        self.assertIsNone(ra.FILE_RE.match(base + ".ndjson.bz2"))
+
+    def test_staged_name_strips_every_ending(self):
+        base = "events_1795071600_1795068000_0_000000_%s" % GUID
+        for end in self.ENDINGS:
+            self.assertEqual(ra.staged_name(base + end), base + ".stash_hec", end)
+
+    def test_compression_of(self):
+        self.assertEqual([ra.compression_of("x" + e) for e in self.ENDINGS],
+                         [None, "gzip", "gzip", "zstd", "zstd", "lz4"])
+
+    def test_promote_each_format(self):
+        for i, fmt in enumerate(ALL_FORMATS):
+            with self.subTest(fmt=fmt):
+                start = H06 + i * 24 * HOUR
+                self.write_hour(start, [event(start + s) for s in range(3)], fmt=fmt)
+                key = "job%d" % i
+                self.submit(start, start + HOUR, key=key)
+                self.agent_run()
+                t = self.task(key)
+                self.assertEqual((t["status"], t["events_staged"]), ("done", 3), t.get("message"))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_corrupt_zst_fails_task(self):
+        self.write_hour(H06, [], fmt="zst", body=b"not zstd")
+        self.submit(H06, H06 + HOUR)
+        self.agent_run()
+        t = self.task()
+        self.assertEqual(t["status"], "failed")
+        self.assertTrue(t["message"].startswith("zstd:"), t["message"])
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_open_stops_early_without_zombie(self):
+        import subprocess
+        from unittest import mock
+        name = self.write_hour(H06, [event(H06 + i % 3000) for i in range(10000)], fmt="zst")
+        path = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd", name)
+        procs = []
+        real = subprocess.Popen
+
+        def record(*a, **k):
+            procs.append(real(*a, **k))
+            return procs[-1]
+        with mock.patch.object(ra.subprocess, "Popen", side_effect=record):
+            with self.backend.open(path) as f:
+                lines = [next(iter(f)) for _ in range(5)]
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(len(procs), 1)
+        self.assertIsNotNone(procs[0].returncode)
+
+    def test_missing_tool_raises(self):
+        name = self.write_hour(H06, [], fmt="zst", body=b"x")
+        path = os.path.join(self.dumps, "year=2026", "month=11", "day=19", "sourcetype=splunkd", name)
+        backend = ra.FilesystemBackend(self.dumps, tools={"zstd": None, "lz4": None})
+        with self.assertRaises(ra.MissingTool) as cm:
+            with backend.open(path):
+                pass
+        self.assertEqual(str(cm.exception), ra.missing_tool_message("zstd"))
+        self.assertEqual(ra.missing_tool_message("zstd"),
+                         "zstd is not installed on this forwarder; its .zst files cannot be sampled or "
+                         "promoted. Install zstd or set zstd_command.")
+
+    def test_resolve_tools_from_settings(self):
+        self.cfg.cp.read_dict({"agent": {"zstd_command": "/nonexistent/zstd", "lz4_command": "sh"}})
+        tools = ra.resolve_tools(self.cfg)
+        self.assertIsNone(tools["zstd"])
+        self.assertTrue(os.path.isabs(tools["lz4"]))
 
 
 class TestRunJob(Base):

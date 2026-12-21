@@ -52,6 +52,7 @@ import shutil
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
@@ -70,12 +71,13 @@ AGENTS = "promotion_agents"
 ACTIVE_JOB_STATUSES = ["pending", "running"]
 STOP_JOB_STATUSES = ("cancel_requested", "cancelled", "failed", "rejected")
 
-# events_<epoch>_<epoch>_<n>_<seq>_<guid>.ndjson[.gz]
+# events_<epoch>_<epoch>_<n>_<seq>_<guid>.ndjson[.gz|.gzip|.zst|.zstd|.lz4]
 # Observed order is <latest>_<earliest>; we take min/max so order does not matter.
-FILE_RE = re.compile(r"^events_(\d{9,11})_(\d{9,11})_.*\.ndjson(\.gz)?$")
+COMPRESSED_EXT = {".gz": "gzip", ".gzip": "gzip", ".zst": "zstd", ".zstd": "zstd", ".lz4": "lz4"}
+FILE_RE = re.compile(r"^events_(\d{9,11})_(\d{9,11})_.*\.ndjson(?:\.(?:gz|gzip|zst|zstd|lz4))?$")
 # The trailing GUID is the server GUID of the instance that wrote the file (the HF).
 GUID_RE = re.compile(
-    r"_([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\.ndjson(?:\.gz)?$")
+    r"_([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\.ndjson(?:\.(?:gz|gzip|zst|zstd|lz4))?$")
 UNKNOWN_GUID = "UNKNOWN"
 DIR_RE = {
     "year": re.compile(r"^year=(\d{4})$"),
@@ -125,6 +127,8 @@ DEFAULTS = {
         "sample_files": "3",
         "sample_lines": "200",
         "sample_max_values": "100",
+        "zstd_command": "zstd",
+        "lz4_command": "lz4",
         "tag_events": "true",
         "heartbeat_interval": "300",
         "task_retention_days": "30",
@@ -357,9 +361,97 @@ def _variants(n):
     return list(dict.fromkeys(["%02d" % n, str(n)]))
 
 
+def compression_of(name):
+    """None (plain NDJSON), "gzip", "zstd" or "lz4", from the file name."""
+    return COMPRESSED_EXT.get(os.path.splitext(name)[1].lower())
+
+
+# Decompressed by the forwarder's own command: Python has no zstd or lz4 before 3.14.
+TOOL_EXT = {"zstd": ".zst", "lz4": ".lz4"}
+
+
+def missing_tool_message(kind):
+    return ("%s is not installed on this forwarder; its %s files cannot be sampled or promoted. "
+            "Install %s or set %s_command." % (kind, TOOL_EXT[kind], kind, kind))
+
+
+class MissingTool(Exception):
+    """The command that decompresses a file is not installed (or not where the setting says)."""
+
+    def __init__(self, kind):
+        super().__init__(missing_tool_message(kind))
+        self.kind = kind
+
+
+def resolve_tools(cfg=None):
+    """{"zstd": absolute path or None, "lz4": ...} from zstd_command / lz4_command."""
+    out = {}
+    for kind in TOOL_EXT:
+        cmd = cfg.get("agent", "%s_command" % kind) if cfg else kind
+        out[kind] = shutil.which(cmd) if cmd else None
+    return out
+
+
+class _ToolStream:
+    """A decompressing process's stdout, remembering whether it was read to the end."""
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.eof = False
+
+    def __iter__(self):
+        for line in self.proc.stdout:
+            yield line
+        self.eof = True
+
+    def read(self, n=-1):
+        b = self.proc.stdout.read(n)
+        if not b or n < 0:
+            self.eof = True
+        return b
+
+
+def _close_tool(proc, stream, kind):
+    """Read to the end: a non-zero exit is a damaged file. Stopped early: stop the process."""
+    proc.stdout.close()
+    if stream.eof:
+        err = proc.stderr.read().decode("utf-8", "replace").strip()
+        proc.stderr.close()
+        if proc.wait() != 0:
+            first = err.splitlines()[0] if err else "exit %d" % proc.returncode
+            if first.startswith(kind + ": "):
+                first = first[len(kind) + 2:]
+            raise OSError("%s: %s" % (kind, first))
+        return
+    proc.stderr.close()
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 @contextlib.contextmanager
-def open_ndjson(path):
-    f = gzip.open(path, "rb") if path.endswith(".gz") else open(path, "rb")
+def open_ndjson(path, tools=None):
+    kind = compression_of(path)
+    if kind in TOOL_EXT:
+        exe = (tools if tools is not None else resolve_tools()).get(kind)
+        if not exe:
+            raise MissingTool(kind)
+        proc = subprocess.Popen([exe, "-dcq", "--", path], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stream = _ToolStream(proc)
+        try:
+            yield stream
+        except BaseException:
+            stream.eof = False  # the caller failed: stop the process, keep the caller's error
+            _close_tool(proc, stream, kind)
+            raise
+        _close_tool(proc, stream, kind)
+        return
+    f = gzip.open(path, "rb") if kind == "gzip" else open(path, "rb")
     try:
         yield f
     finally:
@@ -389,9 +481,10 @@ class FilesystemBackend:
     parent's listing says which exist, so no name variant is ever tried."""
     name = "filesystem"
 
-    def __init__(self, root, mount=None):
+    def __init__(self, root, mount=None, tools=None):
         self.root = root
         self.mount = mount or None
+        self.tools = tools if tools is not None else resolve_tools()
 
     @property
     def location(self):
@@ -467,7 +560,7 @@ class FilesystemBackend:
 
     @contextlib.contextmanager
     def open(self, handle):
-        with open_ndjson(handle) as f:
+        with open_ndjson(handle, self.tools) as f:
             yield f
 
     def walk(self, days=None):
@@ -506,7 +599,7 @@ def make_backend(cfg):
         r, m = os.path.normpath(root), os.path.normpath(mount)
         if r != m and not r.startswith(m.rstrip("/") + "/"):
             raise ValueError("fs_root %s must be fs_mount %s or a directory inside it" % (root, mount))
-    return FilesystemBackend(root, mount)
+    return FilesystemBackend(root, mount, resolve_tools(cfg))
 
 
 # --------------------------------------------------------------------------- #
@@ -821,10 +914,11 @@ STAGED_SUFFIX = ".stash_hec"
 
 
 def staged_name(name):
-    """events_..._<guid>.ndjson[.gz] -> events_..._<guid>.stash_hec"""
-    for ext in (".gz", ".ndjson"):
-        if name.endswith(ext):
-            name = name[:-len(ext)]
+    """events_..._<guid>.ndjson[.gz|.gzip|.zst|.zstd|.lz4] -> events_..._<guid>.stash_hec"""
+    if compression_of(name):
+        name = os.path.splitext(name)[0]
+    if name.endswith(".ndjson"):
+        name = name[:-len(".ndjson")]
     return name + STAGED_SUFFIX
 
 
