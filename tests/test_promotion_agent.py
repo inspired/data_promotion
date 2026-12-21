@@ -274,6 +274,85 @@ class CompressionTest(Base):
         self.assertTrue(os.path.isabs(tools["lz4"]))
 
 
+class MissingToolTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.backend = ra.FilesystemBackend(self.dumps, tools={"zstd": None, "lz4": "/x/lz4"})
+
+    def run_once(self, now=1000):
+        return ra.run_once(self.cfg, self.kv, self.backend, AGENT, {}, self.sink, now=now)
+
+    def test_heartbeat_reports_missing_zstd(self):
+        self.write_hour(H06, [], fmt="zst", body=b"x")
+        self.write_hour(H06 + HOUR, [event(H06 + HOUR + 1)])
+        self.run_once()
+        self.assertEqual(self.kv.get(ra.AGENTS, GUID)["decompress_missing"], ["zstd"])
+
+    def test_no_missing_when_format_absent(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        self.run_once()
+        self.assertEqual(self.kv.get(ra.AGENTS, GUID)["decompress_missing"], [])
+
+    def test_missing_counts_cached_days(self):
+        self.write_hour(H06, [], fmt="zst", body=b"x")  # 2026-11-19
+        cache = ra.publish_catalog(self.kv, self.backend, AGENT, 0, None, 2, 86400, now=H06 + 10)[3]
+        later = H06 + 10 * 86400  # that day is now only in the cache
+        totals = ra.publish_catalog(self.kv, self.backend, AGENT, 0, cache, 2, 10 ** 9, now=later)[1]
+        self.assertEqual(totals["decompress_missing"], ["zstd"])
+
+    def test_task_fails_before_reading_with_missing_tool(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        self.write_hour(H06 + HOUR, [], fmt="zst", body=b"x")
+        self.submit(H06, H06 + 2 * HOUR)
+        self.agent_run()
+        t = self.task()
+        self.assertEqual(t["status"], "failed")
+        self.assertEqual(t["message"], ra.missing_tool_message("zstd"))
+        self.assertEqual(t.get("files_done", 0), 0)
+        d = os.path.join(self.cfg.get("agent", "staging_dir"), "job1")
+        self.assertEqual(os.listdir(d) if os.path.isdir(d) else [], [])
+
+    def test_sampling_skips_missing_tool_files(self):
+        self.write_hour(H06, [event(H06 + 1)])
+        self.write_hour(H06 + HOUR, [], fmt="zst", body=b"x")
+        self.write_hour(H06 + 2 * HOUR, [], fmt="zst", body=b"x")
+        newest = ra.build_catalog(self.backend, AGENT, newest_per_sourcetype=3)[3]
+        with self.assertLogs(ra.log, "WARNING") as logs:
+            ra.publish_fields(self.kv, self.cfg, self.backend, AGENT, newest, {}, 100)
+        self.assertEqual(self.kv.get(ra.FIELDS, "%s|splunkd" % GUID)["files_sampled"], 1)
+        skipped = [l for l in logs.output if "action=sample_skipped" in l]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("tool=zstd", skipped[0])
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd not installed")
+    def test_sample_truncated_zst_no_zombie(self):
+        import subprocess
+        from unittest import mock
+        body = compress("".join(json.dumps(event(H06 + i % 3000)) + "\n" for i in range(10000)).encode(), "zst")
+        self.write_hour(H06, [], fmt="zst", body=body[:len(body) // 2])
+        backend = ra.FilesystemBackend(self.dumps)
+        newest = ra.build_catalog(backend, AGENT, newest_per_sourcetype=1)[3]
+        procs = []
+        real = subprocess.Popen
+
+        def record(*a, **k):
+            procs.append(real(*a, **k))
+            return procs[-1]
+        with mock.patch.object(ra.subprocess, "Popen", side_effect=record):
+            summary = ra.sample_sourcetype(backend, newest["splunkd"], 200, 10)
+        self.assertEqual(summary["events_sampled"], 200)
+        self.assertIsNotNone(procs[0].returncode)
+
+    def test_old_catalog_cache_relists(self):
+        self.write_hour(H06, [], fmt="zst", body=b"x")
+        cache = ra.publish_catalog(self.kv, self.backend, AGENT, 0, None, 2, 86400, now=H06 + 10)[3]
+        cache["version"] = 1
+        with self.assertLogs(ra.log, "INFO") as logs:
+            totals = ra.publish_catalog(self.kv, self.backend, AGENT, 0, cache, 2, 10 ** 9, now=H06 + 20)[1]
+        self.assertTrue(any("scan=full" in l for l in logs.output))
+        self.assertEqual(totals["decompress_missing"], ["zstd"])
+
+
 class TestRunJob(Base):
     def test_filters_by_event_time_and_tags(self):
         evs = [event(H06 + m * 60) for m in range(60)]

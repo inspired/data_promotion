@@ -606,7 +606,7 @@ def make_backend(cfg):
 # Catalog and registration
 # --------------------------------------------------------------------------- #
 
-CATALOG_CACHE_VERSION = 1
+CATALOG_CACHE_VERSION = 2  # 2: parts list the compression formats they hold
 
 
 def scan_store(backend, days=None):
@@ -614,7 +614,8 @@ def scan_store(backend, days=None):
 
     Returns (parts, candidates):
     parts:      {"<sourcetype>|<day>": [files, bytes, earliest, latest,
-                                        {writer GUID: [files, bytes, earliest, latest]}]}
+                                        {writer GUID: [files, bytes, earliest, latest]},
+                                        [compression formats, e.g. "zstd"]]}
     candidates: [[latest epoch, name, handle, sourcetype, day]] for every file, used to pick
                 the newest files per sourcetype for field sampling.
     """
@@ -623,7 +624,11 @@ def scan_store(backend, days=None):
         lo, hi = parse_file_range(name)
         day = date.isoformat()
         candidates.append([hi, name, handle, st, day])
-        p = parts.setdefault("%s|%s" % (st, day), [0, 0, lo, hi, {}])
+        p = parts.setdefault("%s|%s" % (st, day), [0, 0, lo, hi, {}, []])
+        kind = compression_of(name)
+        if kind and kind not in p[5]:
+            p[5].append(kind)
+            p[5].sort()
         g = p[4].setdefault(parse_writer_guid(name), [0, 0, lo, hi])
         for acc in (p, g):
             acc[0] += 1
@@ -656,7 +661,7 @@ def catalog_rows(parts, agent, backend_name, now):
     rows, sources = [], {}
     for pkey in sorted(parts):
         st, day = pkey.rsplit("|", 1)
-        files, size, lo, hi, guids = parts[pkey]
+        files, size, lo, hi, guids = parts[pkey][:5]
         rows.append({
             "_key": "%s|%s" % (aguid, pkey), "agent": aguid, "sourcetype": st, "day": day,
             "files": files, "bytes": size, "earliest": lo, "latest": hi,
@@ -767,7 +772,13 @@ def publish_catalog(kv, backend, agent, newest_per_sourcetype=0, cache=None,
         "files": sum(s["files"] for s in sources),
         "bytes": sum(s["bytes"] for s in sources),
         "sourcetypes": sorted({st for s in sources for st in s["sourcetypes"]}),
+        "decompress_missing": missing_tools(backend, {k for p in parts.values() for k in p[5]}),
     }, newest, new_cache
+
+
+def missing_tools(backend, kinds):
+    """The formats among kinds whose decompression command this forwarder lacks."""
+    return sorted(k for k in kinds if k in TOOL_EXT and not backend.tools.get(k))
 
 
 # --------------------------------------------------------------------------- #
@@ -847,7 +858,14 @@ class FieldSample:
 def sample_sourcetype(backend, files, max_lines, max_values):
     """Sample the first max_lines events of each (name, handle) in files."""
     s = FieldSample()
+    skipped = set()
     for name, handle in files:
+        kind = compression_of(name)
+        if kind in TOOL_EXT and not backend.tools.get(kind):
+            if kind not in skipped:
+                log.warning("action=sample_skipped tool=%s reason=%s", kind, missing_tool_message(kind))
+                skipped.add(kind)
+            continue
         try:
             with backend.open(handle) as f:
                 for raw in read_head(f, max_lines):
@@ -1182,6 +1200,9 @@ def run_task(cfg, backend, kv, job, task, sink_factory):
         raise JobError("invalid destination index %r" % target_index)
 
     files = select_files(backend, sourcetype, earliest, latest, slack, forwarders)
+    missing = missing_tools(backend, {compression_of(n) for n, _, _ in files})
+    if missing:
+        raise MissingTool(missing[0])
     total = sum(s for _, s, _ in files)
     log.info("action=task_selected job=%s sourcetype=%s earliest=%d latest=%d forwarders=%s "
              "target_index=%s files=%d bytes=%d", job_id, sourcetype, earliest, latest,
