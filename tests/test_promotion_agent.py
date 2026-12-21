@@ -813,6 +813,93 @@ class TestIncrementalCatalog(Base):
         self.assertEqual(self.backend.walks, [None, ["2026-11-19", "2026-11-20"]])
 
 
+def jev(doc, raw=False, **kw):
+    """One HEC line whose event is doc: as a JSON string (Ingest Actions), or as is when raw."""
+    ev = {"time": H06, "host": "h1", "event": doc if raw else json.dumps(doc)}
+    ev.update(kw)
+    return json.dumps(ev)
+
+
+class SchemaTest(unittest.TestCase):
+    def sample(self, lines, **limits):
+        s = ra.FieldSample(limits or None)
+        for line in lines:
+            s.add_line(line)
+        return s.summary(100)
+
+    def paths(self, summary):
+        return {r["path"]: r for r in summary["schema"]}
+
+    def test_schema_paths_and_types(self):
+        doc = {"user": {"name": "a", "id": 1}, "tags": ["x"], "ok": True, "v": 1.5, "n": None}
+        out = self.sample([jev(doc), jev(doc), jev({"user": {"name": 3}})])
+        p = self.paths(out)
+        self.assertEqual(p["user.name"]["types"], ["integer", "string"])
+        self.assertEqual(p["user.name"]["count"], 3)
+        self.assertEqual(p["user"]["types"], ["object"])
+        self.assertEqual(p["user.id"]["count"], 2)
+        self.assertEqual(p["tags[]"]["types"], ["string"])
+        self.assertEqual(p["tags"]["types"], ["array"])
+        self.assertEqual(p["ok"]["types"], ["boolean"])
+        self.assertEqual(p["v"]["types"], ["number"])
+        self.assertEqual(p["n"]["types"], ["null"])
+        self.assertEqual((out["json_events"], out["raw_events"], out["schema_truncated"]), (3, 0, False))
+        self.assertEqual(out["schema"][0]["count"], 3)  # most common first
+        self.assertFalse(p["user.name"]["truncated"])
+
+    def test_presence_counted_once_per_event(self):
+        p = self.paths(self.sample([jev({"items": [{"id": 1}, {"id": 2}]})]))
+        self.assertEqual(p["items[].id"]["count"], 1)
+
+    def test_raw_text_events(self):
+        out = self.sample([jev("plain text", raw=True), jev("{not json", raw=True)])
+        self.assertEqual((out["raw_events"], out["json_events"], out["schema"]), (2, 0, []))
+
+    def test_object_event_used_directly(self):
+        self.assertIn("a", self.paths(self.sample([jev({"a": 1}, raw=True)])))
+
+    def test_schema_top_level_shapes(self):
+        out = self.sample([jev("  [1,2]", raw=True), jev("42", raw=True)])
+        self.assertEqual(self.paths(out)["[]"]["types"], ["integer"])
+        self.assertEqual((out["json_events"], out["raw_events"]), (1, 1))
+
+    def test_depth_limit(self):
+        doc = 1
+        for k in "abcdefghi":  # 9 levels
+            doc = {k: doc}
+        p = self.paths(self.sample([jev(doc)], max_depth=8))
+        self.assertIn("i.h.g.f.e.d.c.b", p)
+        self.assertTrue(p["i.h.g.f.e.d.c.b"]["truncated"])
+        self.assertEqual(p["i.h.g.f.e.d.c.b"]["types"], ["object"])
+        self.assertNotIn("i.h.g.f.e.d.c.b.a", p)
+
+    def test_wide_object_not_walked(self):
+        p = self.paths(self.sample([jev({"by_ip": {"10.0.0.%d" % i: 1 for i in range(51)}})]))
+        self.assertEqual((p["by_ip"]["types"], p["by_ip"]["truncated"]), (["object"], True))
+        self.assertEqual(len(p), 1)
+
+    def test_path_count_and_length_limits(self):
+        lines = [jev({"k%03d" % i: 1 for i in range(j * 50, j * 50 + 50)}) for j in range(11)]
+        out = self.sample(lines)
+        self.assertEqual((len(out["schema"]), out["schema_truncated"]), (500, True))
+        p = self.paths(self.sample([jev({"x" * 201: 1, "ok": 1})]))
+        self.assertEqual(list(p), ["ok"])
+
+    def test_promoted_events_skipped(self):
+        out = self.sample([jev({"a": 1}, fields={ra.JOB_FIELD: "j"})])
+        self.assertEqual((out["schema"], out["json_events"]), ([], 0))
+
+    def test_no_values_published(self):
+        out = self.sample([jev({"password": "secret-value", "n": [12345]})])
+        self.assertNotIn("secret-value", json.dumps(out))
+        self.assertNotIn("12345", json.dumps(out))
+
+    def test_schema_limits_from_settings(self):
+        cfg = ra.Config(app_dir="/nonexistent", overrides={"agent": {"schema_max_keys": "7"}})
+        self.assertEqual(ra.schema_limits(cfg),
+                         {"max_depth": 8, "max_keys": 7, "max_paths": 500, "max_path_length": 200})
+
+
 class TestFieldSampling(Base):
     def publish(self, cache=None, now=100):
         newest = ra.build_catalog(self.backend, AGENT, newest_per_sourcetype=2)[3]

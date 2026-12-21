@@ -127,6 +127,10 @@ DEFAULTS = {
         "sample_files": "3",
         "sample_lines": "200",
         "sample_max_values": "100",
+        "schema_max_depth": "8",
+        "schema_max_keys": "50",
+        "schema_max_paths": "500",
+        "schema_max_path_length": "200",
         "zstd_command": "zstd",
         "lz4_command": "lz4",
         "tag_events": "true",
@@ -801,15 +805,102 @@ def read_head(f, max_lines):
         yield raw
 
 
+SCHEMA_LIMITS = {"max_depth": 8, "max_keys": 50, "max_paths": 500, "max_path_length": 200}
+
+
+def schema_limits(cfg):
+    return {k: cfg.getint("agent", "schema_" + k) for k in SCHEMA_LIMITS}
+
+
+def json_type(v):
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, int):
+        return "integer"
+    if isinstance(v, float):
+        return "number"
+    if isinstance(v, str):
+        return "string"
+    if isinstance(v, dict):
+        return "object"
+    if isinstance(v, list):
+        return "array"
+    return "null"
+
+
+def event_document(ev):
+    """The event's JSON document (object or array), or None for raw text. Ingest Actions
+    writes the raw event as a string, so a JSON sourcetype holds JSON inside that string."""
+    doc = ev.get("event")
+    if isinstance(doc, str) and doc.lstrip()[:1] in ("{", "["):
+        try:
+            doc = json.loads(doc)
+        except ValueError:
+            return None
+    return doc if isinstance(doc, (dict, list)) else None
+
+
 class FieldSample:
     """Counts what a sample of HEC events of one sourcetype holds. Only the envelope
-    values (index, host, source) and the names of indexed fields are kept: never the
-    event text or indexed field values, which may be data that was kept out of Splunk
-    on purpose."""
+    values (index, host, source), the names of indexed fields and the schema of JSON
+    events (field paths, JSON types, how many events had each) are kept: never the
+    event text or field values, which may be data that was kept out of Splunk on purpose."""
 
-    def __init__(self):
+    def __init__(self, limits=None):
         self.indexes, self.hosts, self.sources, self.fields = {}, {}, {}, {}
         self.events = self.files = 0
+        self.limits = dict(SCHEMA_LIMITS, **(limits or {}))
+        self.schema = {}  # path -> [types set, events, truncated]
+        self.json_events = self.raw_events = 0
+        self.schema_truncated = False
+
+    def _walk(self, doc):
+        """{path: [types, truncated]} for one document, within the limits."""
+        lim, seen, new = self.limits, {}, [0]
+
+        def note(path, v, truncated=False):
+            if len(path) > lim["max_path_length"]:
+                self.schema_truncated = True
+                return False
+            e = seen.get(path)
+            if e is None:
+                if path not in self.schema:
+                    if len(self.schema) + new[0] >= lim["max_paths"]:
+                        self.schema_truncated = True
+                        return False
+                    new[0] += 1
+                e = seen[path] = [set(), False]
+            e[0].add(json_type(v))
+            e[1] = e[1] or truncated
+            return True
+
+        def children(path, v):
+            if isinstance(v, dict):
+                return [((path + "." + k) if path else k, x) for k, x in v.items()]
+            return [(path + "[]", x) for x in v]
+
+        stack = [(p, x, 1) for p, x in children("", doc)]
+        while stack:
+            path, v, depth = stack.pop()
+            container = isinstance(v, (dict, list)) and len(v) > 0
+            wide = isinstance(v, dict) and len(v) > lim["max_keys"]
+            deep = container and depth >= lim["max_depth"]
+            if not note(path, v, wide or deep) or not container or wide or deep:
+                continue
+            stack.extend((p, x, depth + 1) for p, x in children(path, v))
+        return seen
+
+    def _add_schema(self, ev):
+        doc = event_document(ev)
+        if doc is None:
+            self.raw_events += 1
+            return
+        self.json_events += 1
+        for path, (types, truncated) in self._walk(doc).items():
+            e = self.schema.setdefault(path, [set(), 0, False])
+            e[0] |= types
+            e[1] += 1
+            e[2] = e[2] or truncated
 
     @staticmethod
     def _inc(d, v):
@@ -832,6 +923,7 @@ class FieldSample:
         if isinstance(fields, dict) and JOB_FIELD in fields:
             return  # output of an earlier promotion; never promoted again
         self.events += 1
+        self._add_schema(ev)
         self._inc(self.indexes, ev.get("index"))
         self._inc(self.hosts, ev.get("host"))
         self._inc(self.sources, ev.get("source"))
@@ -852,12 +944,16 @@ class FieldSample:
             "hosts_truncated": hosts_more, "sources_truncated": sources_more,
             "fields_truncated": fields_more,
             "events_sampled": self.events, "files_sampled": self.files,
+            "schema": [{"path": p, "types": sorted(e[0]), "count": e[1], "truncated": e[2]}
+                       for p, e in sorted(self.schema.items(), key=lambda kv: (-kv[1][1], kv[0]))],
+            "json_events": self.json_events, "raw_events": self.raw_events,
+            "schema_truncated": self.schema_truncated,
         }
 
 
-def sample_sourcetype(backend, files, max_lines, max_values):
+def sample_sourcetype(backend, files, max_lines, max_values, limits=None):
     """Sample the first max_lines events of each (name, handle) in files."""
-    s = FieldSample()
+    s = FieldSample(limits)
     skipped = set()
     for name, handle in files:
         kind = compression_of(name)
